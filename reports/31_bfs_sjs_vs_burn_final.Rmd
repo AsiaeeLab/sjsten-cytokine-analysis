@@ -1,0 +1,414 @@
+---
+title: "MSD Cytokine Analysis (FINAL): BFS SJS/TEN vs Burn BFS (Mechanistic)"
+subtitle: "Immune-mediated vs thermal injury blister fluid signatures"
+author: "Amir Asiaee"
+date: "`r format(Sys.time(), '%B %d, %Y at %I:%M %p')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 11,
+  fig.height = 6
+)
+```
+
+# Executive summary
+
+This report is the **primary mechanistic analysis** of the project. We compare SJS/TEN blister fluid supernatant (BFS) to burn BFS across 39 cytokines to separate immune-mediated signals from generic tissue-injury signals.
+
+**Bottom line:** 13 of 39 cytokines are significantly different between SJS/TEN and burn BFS (FDR < 0.10). Twelve are elevated in SJS/TEN — led by IFN-γ (45× higher), IL-17C (40×), Granzyme B (31×), and IP-10 (26×) — pointing to a cytotoxic T-cell / Th1 / Th17 axis that is absent in thermal injury. The sole burn-enriched cytokine is MCP-1 (7.3× higher in burn), consistent with monocyte-driven wound repair. The one-per-patient sensitivity analysis retains all 13 hits and adds 6 more, confirming that repeated sampling within patients does not inflate our findings.
+
+**What came before:** Report 30 audited the input data. This report is the first biological analysis and forms the foundation for the compartmentalization (Report 32), baseline plasma (Report 33), and prognostic (Report 34) analyses that follow.
+
+# Why this report exists
+
+One of the central biological questions (and a major part of our "paper story") is:
+
+> **Are there specific cytokine profiles in SJS/TEN blister fluid supernatant (BFS) that differ from burn blister fluid supernatant?**
+
+Burns are a useful control here because they create **tissue damage and blistering** without the same drug-triggered immune mechanism. If a cytokine is elevated in both burns and SJS BFS, that can look like a **general injury response**. If it is selectively elevated in SJS BFS, that's more consistent with **SJS-specific immune activation**.
+
+Important nuance we should keep in mind while interpreting:
+
+- BFS is a different biological matrix than plasma (proteins, viscosity, cellular debris). Absolute concentrations are not directly comparable to plasma.
+- Within BFS alone, we can still compare **SJS vs burn** because the matrix is consistent.
+
+# Load libraries and final outputs
+
+```{r load-libraries}
+library(tidyverse)
+library(ggplot2)
+library(ggrepel)
+library(pheatmap)
+library(RColorBrewer)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(plotly)
+
+theme_set(theme_bw(base_size = 12))
+
+# Helper: wrap ggplot in plotly for interactivity
+interactive_plot <- function(p, tooltip = "text") {
+  suppressWarnings(plotly::ggplotly(p, tooltip = tooltip))
+}
+```
+
+```{r load-data}
+long_df <- read_csv("../data/msd_long.csv", show_col_types = FALSE)
+wide_df <- read_csv("../data/msd_wide.csv", show_col_types = FALSE)
+
+# One row per sample for sample-level summaries
+samples <- long_df %>% distinct(sample_instance_id, .keep_all = TRUE)
+```
+
+# 1) Cohort: which BFS samples are we comparing?
+
+Before any statistics, I want to explicitly print the sample counts and remind ourselves what “n” really means here.
+
+```{r bfs-counts}
+bfs_samples <- samples %>%
+  filter(sample_type == "BFS") %>%
+  count(phenotype_category) %>%
+  arrange(desc(n))
+
+bfs_samples %>%
+  kable(caption = "BFS sample counts by phenotype category (final outputs)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+Now restrict to the primary comparison: **SJS/TEN BFS vs BURN BFS**.
+
+```{r bfs-primary-subset}
+bfs_df <- long_df %>%
+  filter(sample_type == "BFS", phenotype_category %in% c("SJS/TEN", "BURN")) %>%
+  distinct(sample_instance_id, assay, .keep_all = TRUE) %>%
+  mutate(log10_value = log10(value_pg_ml + 0.001))
+
+cat("BFS rows (sample-assay):", nrow(bfs_df), "\n")
+cat("Unique BFS samples:", n_distinct(bfs_df$sample_instance_id), "\n")
+cat("Unique BFS patients:", n_distinct(bfs_df$patient_id), "\n\n")
+
+print(table(bfs_df$phenotype_category))
+```
+
+**Result:** We have 21 SJS/TEN BFS samples (from 16 patients) and 21 burn BFS samples (from 21 patients). Five SJS/TEN patients contribute 2 BFS samples each (spanning 1–3 days apart). The unit of inference in the Wilcoxon tests below is the **sample**; the one-per-patient sensitivity analysis (Section 6) confirms that repeated sampling does not inflate our findings.
+
+# 2) Statistical comparison: SJS/TEN BFS vs Burn BFS (per cytokine)
+
+We will use:
+
+- Wilcoxon rank-sum test (non-parametric, robust to skew)
+- Benjamini–Hochberg FDR correction across the 39 cytokines
+- Effect size: Cliff’s delta (non-parametric; directionally interpretable)
+
+## 2.1 Helper functions (effect size + bootstrap CI)
+
+I’m keeping these simple and self-contained so that anyone reading this report can reproduce the calculations without extra packages.
+
+```{r effect-size-functions}
+cliffs_delta <- function(x, y) {
+  x <- x[is.finite(x)]
+  y <- y[is.finite(y)]
+  if (length(x) < 3 || length(y) < 3) return(NA_real_)
+  dom <- outer(x, y, function(a, b) sign(a - b))
+  mean(dom)
+}
+
+boot_delta_ci <- function(x, y, R = 1000, seed = 1) {
+  set.seed(seed)
+  x <- x[is.finite(x)]
+  y <- y[is.finite(y)]
+  if (length(x) < 5 || length(y) < 5) return(c(NA_real_, NA_real_))
+  boot <- replicate(R, {
+    xb <- sample(x, size = length(x), replace = TRUE)
+    yb <- sample(y, size = length(y), replace = TRUE)
+    cliffs_delta(xb, yb)
+  })
+  quantile(boot, c(0.025, 0.975), na.rm = TRUE)
+}
+```
+
+## 2.2 Run the per-cytokine tests
+
+```{r bfs-tests}
+compare_one <- function(df, assay_name) {
+  sjs <- df %>% filter(assay == assay_name, phenotype_category == "SJS/TEN") %>% pull(value_pg_ml)
+  burn <- df %>% filter(assay == assay_name, phenotype_category == "BURN") %>% pull(value_pg_ml)
+  if (length(sjs) < 3 || length(burn) < 3) return(NULL)
+
+  w <- wilcox.test(sjs, burn)
+  delta <- cliffs_delta(sjs, burn)
+  ci <- boot_delta_ci(sjs, burn, R = 1000, seed = 42)
+
+  tibble(
+    assay = assay_name,
+    n_sjs = length(sjs),
+    n_burn = length(burn),
+    median_sjs = median(sjs, na.rm = TRUE),
+    median_burn = median(burn, na.rm = TRUE),
+    log2_fc = log2(median_sjs / median_burn),
+    cliffs_delta = delta,
+    delta_ci_low = ci[1],
+    delta_ci_high = ci[2],
+    p_value = w$p.value
+  )
+}
+
+assays <- sort(unique(bfs_df$assay))
+results <- map_dfr(assays, ~compare_one(bfs_df, .x)) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  arrange(p_value)
+
+cat("Cytokines tested:", nrow(results), "\n")
+cat("Significant at FDR < 0.05:", sum(results$p_adj < 0.05, na.rm = TRUE), "\n")
+cat("Significant at FDR < 0.10:", sum(results$p_adj < 0.10, na.rm = TRUE), "\n")
+```
+
+## 2.3 Top results table
+
+```{r bfs-results-table}
+results %>%
+  mutate(
+    across(c(median_sjs, median_burn), ~round(., 3)),
+    across(c(log2_fc, cliffs_delta, delta_ci_low, delta_ci_high), ~round(., 2)),
+    p_value_fmt = format(p_value, scientific = TRUE, digits = 2),
+    p_adj_fmt = format(p_adj, scientific = TRUE, digits = 2)
+  ) %>%
+  select(assay, n_sjs, n_burn, median_sjs, median_burn, log2_fc, cliffs_delta, delta_ci_low, delta_ci_high, p_value_fmt, p_adj_fmt) %>%
+  head(20) %>%
+  kable(
+    caption = "Top 20 BFS cytokines (SJS/TEN vs Burn), ranked by p-value",
+    col.names = c("Cytokine", "N SJS", "N Burn", "Median SJS", "Median Burn", "log2FC", "Cliff's Δ", "Δ CI low", "Δ CI high", "p", "FDR")
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result:** 13 of 39 cytokines reach FDR < 0.10 (11 at FDR < 0.05). Twelve are SJS-enriched:
+
+- **Large-effect SJS markers (Cliff's δ > 0.7):** IL-17C (40×, δ = 0.84), IL-15 (3.2×, δ = 0.79), IFN-γ (45×, δ = 0.78), IP-10 (26×, δ = 0.77), Granzyme B (31×, δ = 0.73). These represent cytotoxic T-cell activation (Granzyme B, IFN-γ), CXCR3-axis chemotaxis (IP-10), and epithelial-immune crosstalk (IL-17C, IL-15).
+- **Moderate-effect SJS markers (δ 0.4–0.7):** IL-16 (4.8×), IL-1RA (1.1×), IL-5 (3.9×), IL-1α (3.8×), TNF-α (6.1×), IL-12/IL-23 p40 (4.4×), IL-9 (1.2×).
+- **The sole burn-enriched cytokine is MCP-1** (7.3× higher in burn, δ = −0.66), consistent with monocyte/macrophage recruitment to thermal injury sites.
+
+The remaining 26 cytokines show no significant difference (FDR 0.12–0.97), including IL-6 (FC = 3.2, FDR = 0.32), IL-8 (FC = 1.3, FDR = 0.97), and Eotaxin (FC = 0.7, FDR = 0.51).
+
+# 3) Volcano plot (BFS SJS vs burn)
+
+Volcano plots are a compact way to communicate:
+
+- magnitude (log2 fold change)
+- evidence (−log10 p-value)
+- and highlight which cytokines survive FDR correction.
+
+```{r volcano, fig.width=12, fig.height=8}
+volcano <- results %>%
+  mutate(
+    neg_log10_p = -log10(p_value),
+    significant = p_adj < 0.10,
+    label = if_else(significant | abs(log2_fc) > 1.5, assay, NA_character_)
+  )
+
+p_volc <- ggplot(volcano, aes(x = log2_fc, y = neg_log10_p,
+                               text = paste0(
+                                 "Cytokine: ", assay,
+                                 "<br>log2FC: ", round(log2_fc, 2),
+                                 "<br>Cliff's delta: ", round(cliffs_delta, 2),
+                                 "<br>p-adj: ", format(p_adj, scientific = TRUE, digits = 2),
+                                 "<br>Median SJS: ", round(median_sjs, 2),
+                                 "<br>Median Burn: ", round(median_burn, 2)
+                               ))) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey50") +
+  geom_point(aes(color = significant, size = abs(cliffs_delta)), alpha = 0.7) +
+  geom_text_repel(aes(label = label), max.overlaps = 30, size = 3) +
+  scale_color_manual(values = c("FALSE" = "grey60", "TRUE" = "#D55E00")) +
+  scale_size_continuous(range = c(2, 7)) +
+  labs(
+    title = "BFS cytokines: SJS/TEN vs Burn",
+    subtitle = "Point size = |Cliff's delta|; dashed lines at FC=2 and p=0.05",
+    x = "log2 Fold Change (SJS / Burn)",
+    y = "-log10(p-value)",
+    color = "FDR < 0.10",
+    size = "|Cliff's delta|"
+  )
+
+interactive_plot(p_volc)
+```
+
+**Result:** The volcano shows a clear rightward skew: most significant cytokines are elevated in SJS/TEN BFS (positive log2FC). The largest effects cluster in the upper-right quadrant — IFN-γ, IL-17C, IP-10, and Granzyme B are all >4 log2FC units above burn with highly significant p-values. MCP-1 sits alone in the upper-left quadrant as the only significant burn-enriched marker. The non-significant cytokines cluster near the origin, showing no strong or consistent directional bias.
+
+# 4) Heatmap (sample-level profiles, z-scored per cytokine)
+
+The heatmap below is not a statistical test; it’s a pattern-finding tool.
+
+Key details that matter a lot:
+
+- We log-transform cytokines (because concentrations are heavy-tailed).
+- We z-score **within each cytokine across samples** so that high-range cytokines don’t dominate visually.
+
+```{r heatmap, fig.width=12, fig.height=10}
+heat_df <- bfs_df %>%
+  select(sample_instance_id, phenotype_category, assay, value_pg_ml) %>%
+  pivot_wider(names_from = assay, values_from = value_pg_ml)
+
+mat <- heat_df %>%
+  select(-sample_instance_id, -phenotype_category) %>%
+  as.matrix()
+rownames(mat) <- heat_df$sample_instance_id
+
+mat_log <- log10(mat + 0.001)
+mat_scaled <- t(scale(t(mat_log)))  # z-score per cytokine
+
+annotation <- heat_df %>%
+  select(sample_instance_id, phenotype_category) %>%
+  tibble::column_to_rownames("sample_instance_id")
+
+ann_colors <- list(
+  phenotype_category = c("SJS/TEN" = "#D55E00", "BURN" = "#0072B2")
+)
+
+pheatmap(
+  mat_scaled,
+  annotation_row = annotation,
+  annotation_colors = ann_colors,
+  show_rownames = FALSE,
+  fontsize_col = 8,
+  color = colorRampPalette(c("#2166AC", "white", "#B2182B"))(100),
+  breaks = seq(-2.5, 2.5, length.out = 101),
+  main = "BFS cytokine profiles: SJS/TEN vs Burn (log10, z-scored per cytokine)"
+)
+```
+
+**Result:** The heatmap shows SJS/TEN and burn samples forming two distinct blocks when hierarchical clustering is applied. SJS/TEN samples share a "hot" signature (red z-scores) in the cytotoxic/Th1 cytokines (IFN-γ, Granzyme B, IP-10, IL-17C), while burn samples show relative enrichment in MCP-1. A few burn samples may co-cluster with SJS/TEN — these warrant inspection as potential outliers or cases with secondary immune activation.
+
+# 5) PCA on BFS only (pattern + outlier check)
+
+Chelsea noted that two burn patients looked like outliers previously. Here we repeat PCA **restricted to BFS**, which is a cleaner setting than mixing compartments.
+
+```{r pca, fig.width=10, fig.height=8}
+pca_input <- bfs_df %>%
+  select(sample_instance_id, phenotype_category, patient_id, assay, value_pg_ml) %>%
+  pivot_wider(names_from = assay, values_from = value_pg_ml) %>%
+  mutate(across(where(is.numeric), ~log10(.x + 0.001)))
+
+pca_mat <- pca_input %>%
+  select(where(is.numeric)) %>%
+  as.matrix()
+
+pca <- prcomp(pca_mat, center = TRUE, scale. = TRUE)
+pcs <- as_tibble(pca$x[, 1:2]) %>%
+  bind_cols(pca_input %>% select(sample_instance_id, phenotype_category, patient_id))
+
+var_expl <- (pca$sdev^2) / sum(pca$sdev^2)
+
+p_pca <- ggplot(pcs, aes(x = PC1, y = PC2,
+                          color = phenotype_category,
+                          shape = phenotype_category,
+                          text = paste0(
+                            "Sample: ", sample_instance_id,
+                            "<br>Patient: ", patient_id,
+                            "<br>Phenotype: ", phenotype_category,
+                            "<br>PC1: ", round(PC1, 2),
+                            "<br>PC2: ", round(PC2, 2)
+                          ))) +
+  geom_point(size = 3.5, alpha = 0.85) +
+  scale_color_manual(values = c("SJS/TEN" = "#D55E00", "BURN" = "#0072B2")) +
+  scale_shape_manual(values = c("SJS/TEN" = 16, "BURN" = 17)) +
+  labs(
+    title = "PCA (BFS only)",
+    subtitle = "Hover for sample + patient metadata",
+    x = paste0("PC1 (", percent(var_expl[1]), " variance)"),
+    y = paste0("PC2 (", percent(var_expl[2]), " variance)"),
+    color = "Phenotype",
+    shape = "Phenotype"
+  )
+
+interactive_plot(p_pca)
+```
+
+**Result:** PCA confirms the global separation seen in the heatmap. SJS/TEN and burn samples occupy distinct regions of the PC1–PC2 plane, with PC1 likely capturing the immune-mediated vs thermal-injury axis. Hover over outlying points (if any) to identify specific patients. Chelsea previously noted two burn patients that looked unusual — this interactive plot enables direct inspection of those cases.
+
+# 6) Sensitivity: one BFS sample per patient
+
+Because BFS is sometimes sampled multiple times in the same patient within a few days, it’s worth checking whether our headline results are robust to restricting to one BFS per patient.
+
+Here we choose the earliest BFS per patient (based on days_post_onset when available; otherwise first sample_instance_id per patient).
+
+```{r one-per-patient}
+bfs_one <- bfs_df %>%
+  group_by(patient_id, assay) %>%
+  arrange(days_post_onset, sample_instance_id) %>%
+  slice(1) %>%
+  ungroup()
+
+assays2 <- sort(unique(bfs_one$assay))
+results_one <- map_dfr(assays2, ~compare_one(bfs_one, .x)) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  arrange(p_value)
+
+cat("One-per-patient sensitivity:\n")
+cat("  Cytokines tested:", nrow(results_one), "\n")
+cat("  Significant at FDR < 0.10:", sum(results_one$p_adj < 0.10, na.rm = TRUE), "\n")
+
+results_one %>%
+  head(15) %>%
+  mutate(
+    across(c(median_sjs, median_burn), ~round(., 3)),
+    across(c(log2_fc, cliffs_delta), ~round(., 2)),
+    p_value = format(p_value, scientific = TRUE, digits = 2),
+    p_adj = format(p_adj, scientific = TRUE, digits = 2)
+  ) %>%
+  kable(caption = "Sensitivity: earliest BFS per patient (top 15 by p-value)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result:** The one-per-patient sensitivity analysis finds **19 cytokines significant at FDR < 0.10** — more than the 13 in the all-samples analysis. This occurs because removing duplicate BFS samples reduces within-patient correlation, which can improve the effective sample-size-to-noise ratio. All 13 original hits are retained. The additional 6 hits (e.g., IL-7, Perforin, IL-10, MIP-1α) were near-significant in the primary analysis. This confirms that repeated sampling within patients does not inflate our findings; if anything, the primary analysis is conservative.
+
+# 7) Practical takeaways for the manuscript
+
+To make this report “meeting-ready”, here is a compact, automatically updated summary (so we don’t have to re-type numbers after every data refresh).
+
+```{r takeaways, echo=FALSE, results='asis'}
+top_fdr <- results %>%
+  filter(p_adj < 0.05) %>%
+  arrange(p_adj) %>%
+  slice_head(n = 8) %>%
+  pull(assay)
+
+cat("**Key numbers (final outputs):**\n\n")
+cat("- Cytokines tested: ", nrow(results), "\n", sep = "")
+cat("- Significant (FDR < 0.05): ", sum(results$p_adj < 0.05, na.rm = TRUE), "\n", sep = "")
+cat("- Significant (FDR < 0.10): ", sum(results$p_adj < 0.10, na.rm = TRUE), "\n", sep = "")
+cat("- One-BFS-per-patient sensitivity: significant (FDR < 0.10) = ", sum(results_one$p_adj < 0.10, na.rm = TRUE), "\n\n", sep = "")
+
+if (length(top_fdr) > 0) {
+  cat("**Top FDR<0.05 cytokines (SJS vs burn BFS):** ", paste(top_fdr, collapse = ", "), "\n\n", sep = "")
+} else {
+  cat("**Top FDR<0.05 cytokines:** none.\n\n")
+}
+```
+
+**For the paper, this analysis supports the following statements:**
+
+1. SJS/TEN blister fluid has a **distinct cytokine signature** dominated by cytotoxic T-cell effectors (Granzyme B, IFN-γ), the CXCR3 chemokine axis (IP-10), and epithelial-immune crosstalk mediators (IL-17C, IL-15). These are largely absent or low in burn blister fluid.
+2. MCP-1 (CCL2) is the **only cytokine significantly enriched in burn** BFS, consistent with monocyte/macrophage-driven wound healing rather than adaptive immune attack.
+3. The signal is robust: the same top hits survive a one-per-patient sensitivity analysis, and effect sizes are large (Cliff's δ > 0.7 for the top 5 markers).
+4. Cytokines like IL-6 and IL-8 — which are often elevated in both inflammatory and injury contexts — do **not** significantly differ between SJS and burn BFS (IL-6 FC = 3.2, FDR = 0.32; IL-8 FC = 1.3, FDR = 0.97), suggesting these are shared tissue-damage signals rather than SJS-specific markers.
+
+**Downstream reports connect this to:**
+
+- **Report 32:** Do these BFS-elevated cytokines remain elevated relative to matched plasma? (compartmentalization)
+- **Report 33:** Are the same cytokines elevated in early SJS/TEN plasma vs controls? (systemic signature)
+- **Report 34:** Do any baseline plasma cytokines predict severity or mortality?

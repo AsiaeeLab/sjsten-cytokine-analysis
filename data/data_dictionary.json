@@ -1,0 +1,22 @@
+{
+  "description": "MSD Cytokine Analysis Data Dictionary v2",
+  "date_created": "2026-03-06T00:59:04.094253",
+  "lod_imputation": "NaN values replaced with LOD/2 (half lower limit of detection)",
+  "acute_definition": "\u226428 days from symptom onset",
+  "baseline_definition": "SJS/TEN plasma collected \u22647 days from onset (prognostic baseline)",
+  "severity_definition": "BSA severity coded as binary: 0 = <10% detached, 1 = \u226510% detached",
+  "paired_definition": "BFS and Plasma collected within 2 days",
+  "columns": {
+    "value_pg_ml": "Cytokine concentration (pg/mL), with LOD/2 imputation for below-detection",
+    "below_lod": "TRUE if value was below detection limit and imputed with LOD/2",
+    "days_post_onset": "Days from symptom onset to sample collection",
+    "acute_sample": "TRUE if days_post_onset \u2264 28",
+    "within_7d": "TRUE if days_post_onset \u2264 7 (any phenotype/sample)",
+    "baseline_plasma_7d": "TRUE if PLASMA sample from SJS/TEN \u2264 7 days",
+    "earliest_plasma_measured": "TRUE if earliest measured plasma sample for patient (by days_post_onset)",
+    "baseline_plasma_7d_earliest": "TRUE if earliest measured SJS/TEN baseline plasma (\u22647d)",
+    "bsa_severe": "TRUE if severe (binary coding: 1 = \u226510% detached), FALSE if 0 = <10%, NA if unknown",
+    "fully_resolved": "TRUE if patient achieved full re-epithelialization",
+    "reepi_censored": "TRUE if re-epithelialization was censored (death/discharge)"
+  }
+}

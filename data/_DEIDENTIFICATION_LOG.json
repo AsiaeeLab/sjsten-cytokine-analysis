@@ -1,0 +1,40 @@
+{
+  "metadata.csv": [
+    "onset_of_symtpoms",
+    "enrollment_date",
+    "other_comorbidities",
+    "mrn",
+    "admit_date",
+    "discharge_date",
+    "reepi_date",
+    "treatments_during_hospitalization_timedatedose_in_relation_to_sampling",
+    "sampling_dates",
+    "unnamed_24",
+    "unnamed_25",
+    "unnamed_26",
+    "unnamed_27",
+    "unnamed_28",
+    "unnamed_29",
+    "unnamed_30",
+    "unnamed_31",
+    "unnamed_32",
+    "unnamed_33",
+    "unnamed_34",
+    "re_epi_date_parsed",
+    "death_date"
+  ],
+  "msd_long.csv": [
+    "collection_date"
+  ],
+  "msd_wide.csv": [
+    "collection_date"
+  ],
+  "paired_samples.csv": [
+    "bfs_date",
+    "plasma_date"
+  ],
+  "sample_timeline.csv": [
+    "onset_date",
+    "collection_date"
+  ]
+}

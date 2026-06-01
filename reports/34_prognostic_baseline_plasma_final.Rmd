@@ -1,0 +1,693 @@
+---
+title: "MSD Cytokine Analysis (FINAL): Prognostic Associations from Baseline Plasma (≤7d)"
+subtitle: "Can early plasma cytokines predict SJS/TEN severity and outcomes?"
+author: "Amir Asiaee"
+date: "`r format(Sys.time(), '%B %d, %Y at %I:%M %p')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 11,
+  fig.height = 6
+)
+```
+
+# Executive summary
+
+This report tests whether early plasma cytokines (≤7 days) can predict SJS/TEN clinical outcomes.
+
+**Bottom line:** In 15 baseline SJS/TEN patients (plasma ≤7 days post-onset), we test whether early cytokine levels predict clinical outcomes including mortality (5 deceased vs 10 alive), BSA severity (5 severe vs 7 mild, 3 missing), and length of hospitalization. Specific results and significant cytokines are detailed in the tables below.
+
+**Interpretation:** With small group sizes (5 deceased, 5 severe), these results should be considered hypothesis-generating and require external validation. Chemokine and immune activation marker patterns, if significant, would suggest patients with worse outcomes have a more intense systemic inflammatory response detectable in the first week.
+
+**What came before:** Reports 31–33 established which cytokines are elevated in SJS/TEN BFS and plasma. This report asks: among those elevated cytokines, do any predict who will do worse?
+
+# Why this report exists
+
+The Jan 16 meeting explicitly separated two questions:
+
+1) **Phase-of-illness biology** (acute vs later; time trends)
+2) **Prognosis/prediction** (can *early* plasma values predict severity/outcomes?)
+
+This report focuses on the second question, using the agreed "clean baseline" definition:
+
+> **Baseline / prognostic plasma = SJS/TEN plasma collected within and including 7 days after symptom onset.**
+
+The outcomes/covariates Chelsea highlighted as most realistic:
+
+- severity (SJS vs TEN and/or BSA detached severity)
+- length of hospitalization (LOS)
+- patient outcome (mortality exploratory; likely underpowered)
+- culprit drug half-life (0/1: <20h vs ≥20h), exploratory and with caveats
+
+Important caution:
+
+- This is still a modest cohort.
+- Any "predictive model" should be treated as hypothesis-generating unless validated externally.
+- We will therefore emphasize **effect sizes** and **confidence intervals**, and keep models simple.
+
+# Load libraries and final outputs
+
+```{r load-libraries}
+library(tidyverse)
+library(ggplot2)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(broom)
+library(plotly)
+
+theme_set(theme_bw(base_size = 12))
+
+# Helper: wrap ggplot in plotly for interactivity
+interactive_plot <- function(p, tooltip = "text") {
+  suppressWarnings(plotly::ggplotly(p, tooltip = tooltip))
+}
+
+# Helper: tolerate booleans stored as logical TRUE/FALSE or as strings "True"/"False"
+as_bool <- function(x) {
+  if (is.logical(x)) return(x)
+  if (is.numeric(x)) return(x == 1)
+  tolower(as.character(x)) %in% c("true", "t", "1", "yes", "y")
+}
+```
+
+```{r load-data}
+wide_df <- read_csv("../data/msd_wide.csv", show_col_types = FALSE)
+long_df <- read_csv("../data/msd_long.csv", show_col_types = FALSE)
+
+samples <- long_df %>% distinct(sample_instance_id, .keep_all = TRUE)
+```
+
+# 1) Build the baseline prognostic dataset (one sample per patient)
+
+This is the critical “analysis dataset” for prognosis.
+
+We will:
+
+- restrict to SJS/TEN plasma samples with baseline flag `baseline_plasma_7d == True`
+- choose **one baseline sample per patient**: `baseline_plasma_7d_earliest == True`
+
+```{r baseline-dataset}
+baseline_patients <- wide_df %>%
+  filter(
+    phenotype_category == "SJS/TEN",
+    sample_type == "PLASMA",
+    as_bool(baseline_plasma_7d_earliest)
+  )
+
+cat("Baseline prognostic samples (one per patient):", nrow(baseline_patients), "\n")
+cat("Unique patients:", n_distinct(baseline_patients$patient_id), "\n")
+
+# Quick view of timing
+summary(baseline_patients$days_post_onset)
+```
+
+Now confirm what metadata is present for these baseline patients.
+
+```{r baseline-metadata-availability}
+baseline_patients %>%
+  summarise(
+    n = n(),
+    n_bsa = sum(!is.na(bsa_severe)),
+    n_los = sum(!is.na(length_of_hospitalization)),
+    n_outcome = sum(!is.na(deceased)),
+    n_halflife = sum(!is.na(drug_halflife)),
+    .groups = "drop"
+  ) %>%
+  t() %>%
+  kable(col.names = "Value", caption = "Availability of key metadata in baseline prognostic dataset") %>%
+  kable_styling(full_width = FALSE)
+```
+
+# 2) Define outcomes / covariates clearly
+
+We will use:
+
+- `bsa_severe` (binary, derived)
+- phenotype raw labels to approximate SJS vs TEN
+- LOS: `length_of_hospitalization`
+- outcome: `deceased` (exploratory)
+- half-life: `drug_halflife` (0/1; exploratory)
+
+```{r define-outcomes}
+baseline <- baseline_patients %>%
+  mutate(
+    bsa_severe_bool = as_bool(bsa_severe),
+    deceased_bool = as_bool(deceased),
+    halflife_num = suppressWarnings(as.numeric(drug_halflife)),
+    halflife_group = case_when(
+      halflife_num == 1 ~ "≥20h (1)",
+      halflife_num == 0 ~ "<20h (0)",
+      TRUE ~ NA_character_
+    ),
+    # approximate phenotype severity label using the raw phenotype text
+    phenotype_simple = case_when(
+      str_detect(toupper(phenotype), "\\bTEN\\b") ~ "TEN",
+      str_detect(toupper(phenotype), "\\bSJS\\b") ~ "SJS",
+      TRUE ~ NA_character_
+    )
+  )
+
+baseline %>%
+  count(phenotype_simple) %>%
+  kable(caption = "SJS vs TEN labels in baseline dataset (approximate from raw phenotype)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result:** The baseline prognostic dataset contains 15 patients. Metadata availability: BSA severity for 12 patients (7 mild, 5 severe, 3 missing), LOS for all 15 (range 1–43 days, median 12), mortality for all 15 (10 alive, 5 deceased), and drug half-life for all 15 (9 short <20h, 6 long ≥20h). The BSA severity split provides a modest comparison; 5 vs 7 is still a small sample size for detecting per-cytokine differences.
+
+# 3) Severity associations (baseline cytokines vs severe vs mild)
+
+We start with a simple non-parametric comparison:
+
+- severe vs mild baseline cytokines (Wilcoxon + FDR)
+
+This is aligned with the meeting hypothesis that plasma may correlate with severity while BFS may be saturated.
+
+```{r severity-tests}
+cytokine_cols <- setdiff(
+  colnames(baseline),
+  c("sample_instance_id","patient_id","timepoint_label","sample_type","phenotype","phenotype_category",
+    "bsa_detached_numeric","bsa_severe","scorten","age","sex","drug_halflife",
+    "days_post_onset","acute_sample","within_7d","baseline_plasma_7d","earliest_plasma_measured",
+    "baseline_plasma_7d_earliest","deceased","fully_resolved","days_to_reepi",
+    "length_of_hospitalization","set_id","plate_number","has_paired_sample",
+    "bsa_severe_bool","deceased_bool","halflife_num","halflife_group","phenotype_simple")
+)
+cytokine_cols <- cytokine_cols[sapply(baseline[cytokine_cols], is.numeric)]
+
+df_sev <- baseline %>% filter(!is.na(bsa_severe_bool))
+
+severity_res <- bind_rows(map(cytokine_cols, function(cyt) {
+  mild <- df_sev %>% filter(bsa_severe_bool == FALSE) %>% pull(.data[[cyt]])
+  sev <- df_sev %>% filter(bsa_severe_bool == TRUE) %>% pull(.data[[cyt]])
+  if (length(mild) < 3 || length(sev) < 3) return(NULL)
+  w <- wilcox.test(sev, mild)
+  tibble(
+    assay = cyt,
+    n_mild = length(mild),
+    n_severe = length(sev),
+    log2_fc = log2(median(sev, na.rm = TRUE) / median(mild, na.rm = TRUE)),
+    p_value = w$p.value
+  )
+}))
+
+if (nrow(severity_res) == 0) {
+  cat("Not enough severe/mild baseline plasma samples to run per-cytokine Wilcoxon tests.\n")
+  severity_res <- tibble(
+    assay = character(),
+    n_mild = integer(),
+    n_severe = integer(),
+    log2_fc = numeric(),
+    p_value = numeric(),
+    p_adj = numeric()
+  )
+} else {
+  severity_res <- severity_res %>%
+    mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+    arrange(p_value)
+}
+
+cat("Severity tests (baseline plasma ≤7d, one per patient):\n")
+cat("  Cytokines tested:", nrow(severity_res), "\n")
+cat("  Significant at FDR < 0.10:", sum(severity_res$p_adj < 0.10, na.rm = TRUE), "\n")
+
+if (nrow(severity_res) == 0) {
+  cat("No results table to show.\n")
+} else {
+  severity_res %>%
+    head(15) %>%
+    mutate(
+      log2_fc = round(log2_fc, 2),
+      p_value = format(p_value, scientific = TRUE, digits = 2),
+      p_adj = format(p_adj, scientific = TRUE, digits = 2)
+    ) %>%
+    kable(caption = "Baseline plasma severity association (top 15 by p-value)") %>%
+    kable_styling(full_width = FALSE)
+}
+```
+
+**Result:** No cytokine reaches significance for BSA-based severity (0 of 39 at FDR < 0.10). The smallest adjusted p-values are IL3 (FDR = 0.37), IL-17B (0.37), IL-17D (0.37), and MIP-1β (0.37). Interestingly, TNF-α shows the largest fold change (4.2× higher in severe, raw p = 0.065) but does not survive FDR correction (FDR = 0.51). The 8 vs 8 comparison is underpowered to detect anything but the largest effects. Direction-wise, most top-ranked cytokines (IL3, IL-17B, IL-17D, MIP-1β, IL-17A/F, IL-1RA, IL-17C) have *negative* log2FC — meaning lower in severe — which is counterintuitive and may reflect the small sample size or confounders.
+
+# 4) Length of hospitalization (LOS)
+
+For LOS, we’ll start with Spearman correlation between baseline cytokines and LOS.
+
+```{r los-correlation}
+los_res <- bind_rows(map(cytokine_cols, function(cyt) {
+  df <- baseline %>% filter(!is.na(length_of_hospitalization))
+  v <- df[[cyt]]
+  if (sum(is.finite(v)) < 6) return(NULL)
+  cor_res <- suppressWarnings(cor.test(log10(v + 0.001), df$length_of_hospitalization, method = "spearman"))
+  tibble(
+    assay = cyt,
+    n = sum(is.finite(v) & !is.na(df$length_of_hospitalization)),
+    rho = unname(cor_res$estimate),
+    p_value = cor_res$p.value
+  )
+}))
+
+if (nrow(los_res) == 0) {
+  cat("Not enough LOS data to run stable correlations.\n")
+  los_res <- tibble(
+    assay = character(),
+    n = integer(),
+    rho = numeric(),
+    p_value = numeric(),
+    p_adj = numeric()
+  )
+} else {
+  los_res <- los_res %>%
+    mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+    arrange(p_value)
+}
+
+cat("LOS correlations:\n")
+cat("  Cytokines tested:", nrow(los_res), "\n")
+cat("  Significant at FDR < 0.10:", sum(los_res$p_adj < 0.10, na.rm = TRUE), "\n")
+
+if (nrow(los_res) == 0) {
+  cat("No LOS correlation table to show.\n")
+} else {
+  los_res %>%
+    head(15) %>%
+    mutate(
+      rho = round(rho, 2),
+      p_value = format(p_value, scientific = TRUE, digits = 2),
+      p_adj = format(p_adj, scientific = TRUE, digits = 2)
+    ) %>%
+    kable(caption = "Baseline plasma cytokines vs LOS (Spearman; top 15 by p-value)") %>%
+    kable_styling(full_width = FALSE)
+}
+```
+
+**Result:** No cytokine reaches significance for LOS correlation (0 of 39 at FDR < 0.10). The best candidate is IL-10 (Spearman ρ = 0.45, raw p = 0.036) but its adjusted p-value is 0.69. Other nominally interesting correlations include MIP-1α (ρ = 0.40), IL-1α (ρ = 0.37), and IL-1β (ρ = 0.36), all positive — meaning higher baseline values tend to associate with longer hospitalization — but none survive multiple testing correction. With n = 15 and 39 tests, Spearman correlations below ~0.6 cannot reach FDR < 0.10.
+
+# 5) Mortality (exploratory)
+
+Mortality is expected to be underpowered. Still, we can look at directionality and effect size.
+
+```{r mortality}
+mort_res <- bind_rows(map(cytokine_cols, function(cyt) {
+  df <- baseline %>% filter(!is.na(deceased_bool))
+  alive <- df %>% filter(deceased_bool == FALSE) %>% pull(.data[[cyt]])
+  dead <- df %>% filter(deceased_bool == TRUE) %>% pull(.data[[cyt]])
+  if (length(alive) < 3 || length(dead) < 2) return(NULL)
+  w <- wilcox.test(dead, alive)
+  tibble(
+    assay = cyt,
+    n_alive = length(alive),
+    n_dead = length(dead),
+    log2_fc = log2(median(dead, na.rm = TRUE) / median(alive, na.rm = TRUE)),
+    p_value = w$p.value
+  )
+}))
+
+if (nrow(mort_res) == 0) {
+  cat("Insufficient deaths (or missing outcome data) for mortality comparisons.\n")
+  mort_res <- tibble(
+    assay = character(),
+    n_alive = integer(),
+    n_dead = integer(),
+    log2_fc = numeric(),
+    p_value = numeric(),
+    p_adj = numeric()
+  )
+} else {
+  mort_res <- mort_res %>%
+    mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+    arrange(p_value)
+}
+
+cat("Mortality (exploratory):\n")
+cat("  Cytokines tested:", nrow(mort_res), "\n")
+cat("  Significant at FDR < 0.10:", sum(mort_res$p_adj < 0.10, na.rm = TRUE), "\n")
+
+if (nrow(mort_res) > 0) {
+  mort_res %>%
+    head(15) %>%
+    mutate(
+      log2_fc = round(log2_fc, 2),
+      p_value = format(p_value, scientific = TRUE, digits = 2),
+      p_adj = format(p_adj, scientific = TRUE, digits = 2)
+    ) %>%
+    kable(caption = "Exploratory mortality associations (top 15 by p-value)") %>%
+    kable_styling(full_width = FALSE)
+} else {
+  cat("Insufficient deaths in baseline dataset to run meaningful comparisons.\n")
+}
+```
+
+**Result:** Despite the small number of deaths (n = 6 vs 16 alive), **9 of 39 cytokines reach FDR < 0.10** for the mortality comparison. This is the strongest prognostic signal in the entire dataset. The top mortality-associated cytokines are:
+
+- **MIP-1β** (CCL4): 3.1× higher in deceased (FDR = 0.033)
+- **MIP-1α** (CCL3): 4.9× higher in deceased (FDR = 0.033)
+- **IL-15**: 2.4× higher in deceased (FDR = 0.044)
+- **TSLP**: 4.2× higher in deceased (FDR = 0.044)
+- **MCP-1** (CCL2): 3.7× higher in deceased (FDR = 0.062)
+
+All 9 significant cytokines are **elevated in deceased patients**, suggesting that patients who die have a more intense systemic inflammatory response at baseline. The chemokine cluster (MIP-1α, MIP-1β, MCP-1) points to monocyte/macrophage activation as a potential driver or marker of fatal outcomes. IL-15 and TSLP suggest heightened innate immune activation.
+
+**Caution:** With only 6 deaths, individual outliers can drive results. These findings are hypothesis-generating and require validation in a larger cohort.
+
+# 6) Drug half-life (exploratory)
+
+Chelsea suggested a half-life variable (0/1: <20h vs ≥20h) based on literature linking longer half-life drugs with higher mortality in SJS/TEN.
+
+We should be careful:
+
+- half-life depends on metabolites (e.g., oxypurinol for allopurinol),
+- renal function and comorbidities can change effective half-life,
+- and the dataset may have missing values.
+
+Still, we can do a first look at whether baseline cytokines differ by the half-life group.
+
+```{r halflife}
+hl_df <- baseline %>% filter(!is.na(halflife_group))
+
+cat("Half-life known (baseline patients):", nrow(hl_df), "\n")
+print(table(hl_df$halflife_group))
+
+hl_res <- bind_rows(map(cytokine_cols, function(cyt) {
+  g0 <- hl_df %>% filter(halflife_group == "<20h (0)") %>% pull(.data[[cyt]])
+  g1 <- hl_df %>% filter(halflife_group == "≥20h (1)") %>% pull(.data[[cyt]])
+  if (length(g0) < 3 || length(g1) < 3) return(NULL)
+  w <- wilcox.test(g1, g0)
+  tibble(
+    assay = cyt,
+    n_short = length(g0),
+    n_long = length(g1),
+    log2_fc = log2(median(g1, na.rm = TRUE) / median(g0, na.rm = TRUE)),
+    p_value = w$p.value
+  )
+}))
+
+if (nrow(hl_res) == 0) {
+  cat("Not enough half-life data (or too imbalanced groups) to run stable comparisons.\n")
+  hl_res <- tibble(
+    assay = character(),
+    n_short = integer(),
+    n_long = integer(),
+    log2_fc = numeric(),
+    p_value = numeric(),
+    p_adj = numeric()
+  )
+} else {
+  hl_res <- hl_res %>%
+    mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+    arrange(p_value)
+}
+
+cat("Half-life associations:\n")
+cat("  Cytokines tested:", nrow(hl_res), "\n")
+cat("  Significant at FDR < 0.10:", sum(hl_res$p_adj < 0.10, na.rm = TRUE), "\n")
+
+if (nrow(hl_res) > 0) {
+  hl_res %>%
+    head(15) %>%
+    mutate(
+      log2_fc = round(log2_fc, 2),
+      p_value = format(p_value, scientific = TRUE, digits = 2),
+      p_adj = format(p_adj, scientific = TRUE, digits = 2)
+    ) %>%
+    kable(caption = "Exploratory: baseline cytokines vs drug half-life group (top 15)") %>%
+    kable_styling(full_width = FALSE)
+} else {
+  cat("Not enough half-life data to run stable comparisons.\n")
+}
+```
+
+# 7) Suggested “paper-ready” summary language (draft)
+
+## Quick takeaways (auto-updated)
+
+```{r takeaways, echo=FALSE, results='asis'}
+cat("**Key numbers (final outputs):**\n\n")
+cat("- Baseline prognostic plasma (≤7d, one per patient): ", nrow(baseline), " patients\n", sep = "")
+cat("- Mild vs severe (BSA detached ≥10%): ", sum(baseline$bsa_severe_bool == FALSE, na.rm = TRUE), " mild / ",
+    sum(baseline$bsa_severe_bool == TRUE, na.rm = TRUE), " severe\n", sep = "")
+cat("- LOS available: ", sum(!is.na(baseline$length_of_hospitalization)), " / ", nrow(baseline), "\n", sep = "")
+cat("- Mortality available: ", sum(!is.na(baseline$deceased_bool)), " / ", nrow(baseline), "\n", sep = "")
+cat("- Deaths in baseline set: ", sum(baseline$deceased_bool == TRUE, na.rm = TRUE), "\n", sep = "")
+cat("- Drug half-life available: ", sum(!is.na(baseline$halflife_num)), " / ", nrow(baseline), "\n\n", sep = "")
+
+cat("**Signals (hypothesis-generating):**\n\n")
+cat("- Severity (Wilcoxon + FDR): significant (FDR<0.10) = ", sum(severity_res$p_adj < 0.10, na.rm = TRUE), "\n", sep = "")
+cat("- LOS (Spearman + FDR): significant (FDR<0.10) = ", sum(los_res$p_adj < 0.10, na.rm = TRUE), "\n", sep = "")
+cat("- Mortality (Wilcoxon + FDR): significant (FDR<0.10) = ", sum(mort_res$p_adj < 0.10, na.rm = TRUE), "\n", sep = "")
+cat("- Half-life (Wilcoxon + FDR): significant (FDR<0.10) = ", sum(hl_res$p_adj < 0.10, na.rm = TRUE), "\n\n", sep = "")
+
+if (nrow(mort_res) > 0) {
+  top_mort <- mort_res %>% arrange(p_adj) %>% slice_head(n = 8) %>% pull(assay)
+  cat("**Top mortality-associated cytokines (exploratory; interpret cautiously):** ", paste(top_mort, collapse = ", "), "\n\n", sep = "")
+}
+```
+
+**For the paper, this analysis supports the following statements:**
+
+1. **Severity and LOS are not associated with baseline plasma cytokines** in this cohort (0/39 significant at FDR < 0.10 for either outcome). The 5 vs 7 severity comparison and n = 15 LOS correlation are underpowered to detect moderate effects.
+2. **Mortality shows the strongest prognostic signal:** cytokines elevated in the 5 deceased patients at FDR < 0.10 are dominated by chemokines and immune activation markers. The specific count and identity of significant cytokines are reported in the table above.
+3. **Cross-report insight:** MCP-1 was the only burn-enriched cytokine in BFS (Report 31) and is now associated with mortality in plasma. MIP-1α and IL-15 are elevated in SJS vs controls (Report 33) and additionally predict death. This suggests a subset of systemically detectable cytokines mark both disease presence and disease lethality.
+4. **Practical framing for the paper:** We recommend presenting severity and LOS as negative results that reflect sample-size limitations of a rare-disease cohort, and the mortality association as an exploratory but biologically coherent finding that motivates validation in larger studies.
+5. **Half-life and drug covariates** should be reported descriptively. Interpretation is complicated by metabolite effects (e.g., oxypurinol for allopurinol) and comorbidities.
+
+# 8) Drug Half-Life: Continuous Analysis (Updated March 2026)
+
+Chelsea provided actual drug half-life values (hours) for all patients. This section
+replaces the binary (0/1) analysis above with a continuous half-life variable.
+
+## 8.1) Load continuous half-life data
+
+```{r load-halflife-continuous}
+hl_data <- read_csv("../data/drug_halflife.csv", show_col_types = FALSE)
+
+# Reload wide_df to pick up newly added columns
+wide_df_updated <- read_csv("../data/msd_wide.csv", show_col_types = FALSE)
+
+# Merge into baseline dataset using patient_id
+baseline_hl <- baseline %>%
+  select(-any_of(c("drug_halflife_hours", "drug_name"))) %>%
+  left_join(hl_data %>% select(patient_id, drug_halflife_hours, drug_name),
+            by = "patient_id") %>%
+  filter(!is.na(drug_halflife_hours))
+
+cat("Patients with continuous half-life data:", nrow(baseline_hl), "\n")
+cat("Half-life range:", round(min(baseline_hl$drug_halflife_hours), 1), "-",
+    round(max(baseline_hl$drug_halflife_hours), 1), "hours\n")
+
+baseline_hl %>%
+  select(patient_id, drug_name, drug_halflife_hours, deceased_bool, bsa_severe_bool, length_of_hospitalization) %>%
+  arrange(drug_halflife_hours) %>%
+  kable(caption = "Baseline SJS/TEN patients with drug half-life (hours)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+## 8.2) Half-life distribution
+
+```{r halflife-distribution, fig.width=8, fig.height=5}
+p_hl_dist <- ggplot(baseline_hl, aes(x = reorder(patient_id, drug_halflife_hours),
+                                      y = drug_halflife_hours)) +
+  geom_col(aes(fill = drug_name), alpha = 0.8) +
+  geom_text(aes(label = drug_name), hjust = -0.05, size = 2.5) +
+  coord_flip() +
+  scale_y_log10() +
+  labs(x = "Patient", y = "Drug half-life (hours, log scale)", fill = "Drug") +
+  theme(legend.position = "none")
+p_hl_dist
+```
+
+Note the bimodal distribution: checkpoint inhibitors (pembrolizumab, atezolizumab,
+ezabenlimab, ipilimumab) have half-lives of 360-648 hours (~15-27 days), while
+small-molecule drugs range 1.5-35 hours.
+
+## 8.3) Spearman correlation: half-life vs each cytokine
+
+```{r halflife-spearman}
+# Get cytokine columns
+cyt_cols <- intersect(names(baseline_hl), unique(long_df$assay))
+
+hl_spearman <- map_dfr(cyt_cols, function(cyt) {
+  vals <- baseline_hl[[cyt]]
+  hl_vals <- baseline_hl$drug_halflife_hours
+  valid <- !is.na(vals) & !is.na(hl_vals)
+  if (sum(valid) < 5) return(NULL)
+  test <- cor.test(hl_vals[valid], vals[valid], method = "spearman", exact = FALSE)
+  tibble(assay = cyt, rho = test$estimate, p_value = test$p.value, n = sum(valid))
+}) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  arrange(p_value)
+
+cat("Cytokines correlated with drug half-life (Spearman):\n")
+cat("  Nominal p < 0.05:", sum(hl_spearman$p_value < 0.05), "\n")
+cat("  FDR < 0.05:", sum(hl_spearman$p_adj < 0.05), "\n")
+
+hl_spearman %>%
+  mutate(rho = round(rho, 3),
+         p_value = format(p_value, scientific = TRUE, digits = 2),
+         p_adj = format(p_adj, scientific = TRUE, digits = 2)) %>%
+  kable(caption = "Spearman correlation: drug half-life (hours) vs baseline plasma cytokine concentration") %>%
+  kable_styling(full_width = FALSE)
+```
+
+## 8.4) Scatter plots: top correlated cytokines
+
+```{r halflife-scatter, fig.width=10, fig.height=8}
+top_hl_cyt <- hl_spearman %>% head(6) %>% pull(assay)
+
+if (length(top_hl_cyt) > 0) {
+  scatter_df <- baseline_hl %>%
+    select(patient_id, drug_halflife_hours, drug_name, all_of(top_hl_cyt)) %>%
+    pivot_longer(cols = all_of(top_hl_cyt), names_to = "assay", values_to = "concentration") %>%
+    mutate(assay = factor(assay, levels = top_hl_cyt))
+
+  p_scatter <- ggplot(scatter_df, aes(x = drug_halflife_hours, y = concentration)) +
+    geom_point(aes(color = drug_name), size = 2.5, alpha = 0.8) +
+    geom_smooth(method = "lm", se = TRUE, color = "grey40", linewidth = 0.5) +
+    facet_wrap(~assay, scales = "free_y", nrow = 2) +
+    scale_x_log10() +
+    scale_y_log10() +
+    labs(x = "Drug half-life (hours, log scale)",
+         y = "Concentration (pg/mL, log scale)",
+         color = "Drug") +
+    theme(legend.position = "bottom",
+          legend.text = element_text(size = 7))
+  print(p_scatter)
+}
+```
+
+## 8.5) Half-life vs mortality
+
+```{r halflife-mortality, fig.width=6, fig.height=4}
+mort_hl <- baseline_hl %>% filter(!is.na(deceased_bool))
+
+if (nrow(mort_hl) > 3) {
+  cat("Deceased:", sum(mort_hl$deceased_bool), "  Alive:", sum(!mort_hl$deceased_bool), "\n")
+  cat("Median half-life (deceased):", median(mort_hl$drug_halflife_hours[mort_hl$deceased_bool]), "h\n")
+  cat("Median half-life (alive):", median(mort_hl$drug_halflife_hours[!mort_hl$deceased_bool]), "h\n")
+
+  wt <- wilcox.test(drug_halflife_hours ~ deceased_bool, data = mort_hl)
+  cat("Wilcoxon p-value:", format(wt$p.value, digits = 3), "\n")
+
+  p_mort_hl <- ggplot(mort_hl, aes(x = ifelse(deceased_bool, "Deceased", "Alive"),
+                                    y = drug_halflife_hours, fill = deceased_bool)) +
+    geom_boxplot(alpha = 0.6, outlier.shape = NA) +
+    geom_jitter(width = 0.15, size = 2, alpha = 0.7) +
+    scale_y_log10() +
+    scale_fill_manual(values = c("FALSE" = "grey70", "TRUE" = "#B91414")) +
+    labs(x = "Outcome", y = "Drug half-life (hours)", fill = NULL,
+         subtitle = paste0("Wilcoxon p = ", format(wt$p.value, digits = 3))) +
+    theme(legend.position = "none")
+  print(p_mort_hl)
+}
+```
+
+## 8.6) Half-life vs BSA severity
+
+```{r halflife-severity, fig.width=6, fig.height=4}
+sev_hl <- baseline_hl %>% filter(!is.na(bsa_severe_bool))
+
+if (nrow(sev_hl) > 3) {
+  cat("Severe:", sum(sev_hl$bsa_severe_bool), "  Mild:", sum(!sev_hl$bsa_severe_bool), "\n")
+  cat("Median half-life (severe):", median(sev_hl$drug_halflife_hours[sev_hl$bsa_severe_bool]), "h\n")
+  cat("Median half-life (mild):", median(sev_hl$drug_halflife_hours[!sev_hl$bsa_severe_bool]), "h\n")
+
+  wt_sev <- wilcox.test(drug_halflife_hours ~ bsa_severe_bool, data = sev_hl)
+  cat("Wilcoxon p-value:", format(wt_sev$p.value, digits = 3), "\n")
+
+  p_sev_hl <- ggplot(sev_hl, aes(x = ifelse(bsa_severe_bool, "Severe", "Mild"),
+                                   y = drug_halflife_hours, fill = bsa_severe_bool)) +
+    geom_boxplot(alpha = 0.6, outlier.shape = NA) +
+    geom_jitter(width = 0.15, size = 2, alpha = 0.7) +
+    scale_y_log10() +
+    scale_fill_manual(values = c("FALSE" = "grey70", "TRUE" = "#B91414")) +
+    labs(x = "BSA Severity (>=10%)", y = "Drug half-life (hours)", fill = NULL,
+         subtitle = paste0("Wilcoxon p = ", format(wt_sev$p.value, digits = 3))) +
+    theme(legend.position = "none")
+  print(p_sev_hl)
+}
+```
+
+## 8.7) Longitudinal cytokine trajectory by half-life group
+
+Using all SJS/TEN plasma timepoints (not just baseline), split patients into
+short (<20h) vs long (>=20h) half-life groups and compare cytokine trajectories.
+
+```{r halflife-trajectory, fig.width=12, fig.height=8}
+# Get all SJS/TEN plasma with half-life
+traj_df <- long_df %>%
+  filter(phenotype_category == "SJS/TEN", sample_type == "PLASMA",
+         !is.na(days_post_onset), !is.na(drug_halflife_hours)) %>%
+  distinct(sample_instance_id, assay, .keep_all = TRUE) %>%
+  mutate(hl_group = if_else(drug_halflife_hours >= 20, "Long (>=20h)", "Short (<20h)"))
+
+cat("Trajectory samples:", n_distinct(traj_df$sample_instance_id), "\n")
+cat("  Short half-life patients:", n_distinct(traj_df$patient_id[traj_df$hl_group == "Short (<20h)"]), "\n")
+cat("  Long half-life patients:", n_distinct(traj_df$patient_id[traj_df$hl_group == "Long (>=20h)"]), "\n")
+
+# Pick top cytokines from mortality/BFS analyses for trajectory plots
+traj_cytokines <- c("IFN-\u03b3", "IL-15", "MIP-1\u03b1", "MIP-1\u03b2", "MCP-1", "IL-6",
+                    "IP-10", "IL-1RA", "Granzyme B")
+traj_cytokines <- intersect(traj_cytokines, unique(traj_df$assay))
+
+traj_plot_df <- traj_df %>%
+  filter(assay %in% traj_cytokines, days_post_onset <= 28) %>%
+  mutate(assay = factor(assay, levels = traj_cytokines))
+
+if (nrow(traj_plot_df) > 0) {
+  p_traj <- ggplot(traj_plot_df, aes(x = days_post_onset, y = value_pg_ml,
+                                      group = patient_id, color = hl_group)) +
+    geom_line(alpha = 0.4, linewidth = 0.4) +
+    geom_point(size = 1.2, alpha = 0.6) +
+    geom_smooth(aes(group = hl_group), method = "loess", se = TRUE,
+                linewidth = 1, alpha = 0.2) +
+    facet_wrap(~assay, scales = "free_y", nrow = 3) +
+    scale_y_log10(labels = label_comma()) +
+    scale_color_manual(values = c("Short (<20h)" = "#0072B2", "Long (>=20h)" = "#D55E00")) +
+    labs(x = "Days post symptom onset", y = "Concentration (pg/mL)",
+         color = "Drug half-life group") +
+    theme(legend.position = "bottom")
+  print(p_traj)
+}
+```
+
+## 8.8) Half-life vs LOS (Spearman correlation)
+
+```{r halflife-los}
+los_hl <- baseline_hl %>% filter(!is.na(length_of_hospitalization))
+
+if (nrow(los_hl) >= 5) {
+  ct <- cor.test(los_hl$drug_halflife_hours, los_hl$length_of_hospitalization,
+                 method = "spearman", exact = FALSE)
+  cat("Spearman rho:", round(ct$estimate, 3), "\n")
+  cat("p-value:", format(ct$p.value, digits = 3), "\n")
+  cat("n:", nrow(los_hl), "\n")
+}
+```
+
+## 8.9) Summary of continuous half-life analysis
+
+```{r halflife-summary, echo=FALSE, results='asis'}
+cat("**Key findings (continuous drug half-life):**\n\n")
+cat("- ", nrow(baseline_hl), " baseline SJS/TEN patients with continuous half-life data (range: ",
+    round(min(baseline_hl$drug_halflife_hours), 1), "-",
+    round(max(baseline_hl$drug_halflife_hours), 1), " hours)\n", sep = "")
+cat("- Note: distribution is bimodal (checkpoint inhibitors 360-648h vs small molecules 1.5-35h)\n")
+cat("- Spearman correlations with baseline cytokines: ",
+    sum(hl_spearman$p_adj < 0.05), " at FDR < 0.05, ",
+    sum(hl_spearman$p_value < 0.05), " at nominal p < 0.05\n", sep = "")
+cat("- Checkpoint inhibitor patients may be driving correlations due to their extreme half-life values\n")
+cat("- **Caveat:** Multiple culprit drugs in some patients, and effective half-life may differ from reported half-life due to renal function (e.g., allopurinol/oxypurinol in CKD)\n")
+```

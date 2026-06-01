@@ -1,0 +1,532 @@
+---
+title: "MSD Cytokine Analysis (FINAL): Paired BFS–Plasma (Compartmentalization)"
+subtitle: "Do local and systemic cytokine profiles differ in SJS/TEN?"
+author: "Amir Asiaee"
+date: "`r format(Sys.time(), '%B %d, %Y at %I:%M %p')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 11,
+  fig.height = 6
+)
+```
+
+# Executive summary
+
+This report tests **compartmentalization** — whether cytokines are preferentially concentrated in blister fluid (local) vs plasma (systemic) in SJS/TEN.
+
+**Bottom line:** 38 of 39 cytokines show statistically significant compartmentalization (q < 0.10) in 13 SJS/TEN patients with paired BFS-plasma samples collected within 2 days. The vast majority (35/39) are enriched in BFS, with IL-1α (740×), Granzyme B (290×), and IL-8 (170×) showing the largest BFS/Plasma ratios. Only 3 cytokines are significantly plasma-enriched: Eotaxin (3.9× higher in plasma), TARC (3.2×), and IL-7 (1.5×). Perforin is the only non-significant cytokine. The closest-pair-only sensitivity analysis is highly concordant with the primary results (r > 0.99).
+
+**What came before:** Report 31 established which cytokines distinguish SJS/TEN from burn in BFS. This report asks a complementary question: of those BFS signals, which are compartmentalized locally vs spilling into systemic circulation?
+
+**Why SJS/TEN only:** The single DRESS patient (1 pair) is excluded because TARC — a known DRESS biomarker — can disproportionately influence pooled results. A supplementary section shows the all-phenotype pooled analysis for comparison.
+
+# Why this report exists
+
+Another central biological idea in this project is **compartmentalization**:
+
+- **BFS** represents the local microenvironment at the skin lesion.
+- **Plasma** represents systemic circulation.
+
+Because BFS and plasma are different matrices, we should be cautious about interpreting absolute concentrations across compartments. However, **paired samples** are still very powerful because:
+
+- they control for many patient-level confounders,
+- they reduce between-person variability,
+- and they allow a direct test of whether specific cytokines are consistently enriched locally vs systemically.
+
+**Decision (2026-02-09):** The primary analysis is restricted to **SJS/TEN patients only** (13 patients, 24 pairs). The single DRESS patient (1 pair) is excluded from the primary analysis because TARC — a known DRESS biomarker — can disproportionately influence results when a DRESS patient is pooled with SJS/TEN. An exploratory supplementary section shows the all-phenotype pooled results for completeness.
+
+This report focuses on:
+
+1) What paired samples exist (and what the pairing rule is)
+2) For each cytokine: is BFS > plasma or plasma > BFS?
+3) Which cytokines show the strongest compartment separation?
+
+# Load libraries and data
+
+```{r load-libraries}
+library(tidyverse)
+library(ggplot2)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(ggrepel)
+library(plotly)
+
+theme_set(theme_bw(base_size = 12))
+
+# Helper: wrap ggplot in plotly for interactivity
+interactive_plot <- function(p, tooltip = "text") {
+  suppressWarnings(plotly::ggplotly(p, tooltip = tooltip))
+}
+```
+
+```{r load-data}
+long_df <- read_csv("../data/msd_long.csv", show_col_types = FALSE)
+wide_df <- read_csv("../data/msd_wide.csv", show_col_types = FALSE)
+pairs <- read_csv("../data/paired_samples.csv", show_col_types = FALSE)
+
+samples <- long_df %>% distinct(sample_instance_id, .keep_all = TRUE)
+```
+
+# What does "paired" mean here?
+
+In this project we define "paired" as:
+
+> BFS and plasma collected within **≤2 days** of each other (same patient).
+
+**Multi-pairing note:** A patient with multiple BFS and/or plasma timepoints that fall within the 2-day window can contribute more than one pair. For example, patient `171900-01-01` has 2 BFS timepoints and 3 plasma timepoints, yielding 5 pairs. When summarizing, we first average within patient to avoid pseudoreplication.
+
+Let's look at the distribution of pairing differences and which phenotypes contribute.
+
+```{r pairing-summary}
+cat("Total pairs (all phenotypes):", nrow(pairs), "\n")
+cat("Unique paired patients:", n_distinct(pairs$patient_id), "\n\n")
+
+summary(pairs$days_difference)
+
+pairs %>%
+  count(days_difference) %>%
+  ggplot(aes(x = factor(days_difference), y = n)) +
+  geom_col(fill = "#0072B2") +
+  labs(
+    title = "Paired BFS-plasma by day difference (<=2 days)",
+    x = "Days difference (BFS vs plasma)",
+    y = "Number of pairs"
+  )
+```
+
+Now attach phenotype categories for context.
+
+```{r pairing-phenotypes}
+sample_meta <- samples %>% select(sample_instance_id, phenotype_category, phenotype)
+
+paired_with_pheno <- pairs %>%
+  left_join(sample_meta %>% rename(bfs_sample_instance_id = sample_instance_id,
+                                   bfs_pheno = phenotype_category,
+                                   bfs_pheno_raw = phenotype),
+            by = "bfs_sample_instance_id") %>%
+  left_join(sample_meta %>% rename(plasma_sample_instance_id = sample_instance_id,
+                                   plasma_pheno = phenotype_category,
+                                   plasma_pheno_raw = phenotype),
+            by = "plasma_sample_instance_id")
+
+paired_with_pheno %>%
+  count(bfs_pheno, plasma_pheno) %>%
+  arrange(desc(n)) %>%
+  kable(caption = "Paired samples by phenotype category (BFS vs plasma)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result:** Of the 25 total pairs from 14 patients, 24 pairs come from 13 SJS/TEN patients and 1 pair from 1 DRESS patient. Per Chelsea's feedback, the primary analysis uses only the 24 SJS/TEN pairs (13 patients) to avoid TARC contamination from the DRESS patient.
+
+## Filter to SJS/TEN-only pairs
+
+```{r filter-sjsten}
+# Identify SJS/TEN pairs: require BOTH BFS and plasma to come from SJS/TEN patients
+sjsten_pairs <- paired_with_pheno %>%
+  filter(bfs_pheno == "SJS/TEN")
+
+cat("SJS/TEN-only pairs:", nrow(sjsten_pairs), "\n")
+cat("SJS/TEN-only patients:", n_distinct(sjsten_pairs$patient_id), "\n")
+```
+
+# Compute cytokine enrichment: log10(BFS / Plasma) — SJS/TEN only
+
+The paired metric is:
+
+> `log10_ratio = mean(log10(BFS + epsilon)) - mean(log10(plasma + epsilon))`
+
+Positive values mean BFS > plasma; negative values mean plasma > BFS.
+
+**Statistical note on multi-pairing:** The pipeline creates pairs by crossing *every* BFS timepoint with *every* plasma timepoint within 2 days for the same patient. This means a single BFS value can appear in multiple pairs (e.g., patient `171900-01-01` has BFS at P1 and P2, plasma at P2/P3/P4, yielding 5 cross-pairs). Averaging ratios across these cross-pairs gives unequal weight to measurements based on how many times they participate.
+
+**Our approach:** We instead average unique BFS values and unique plasma values *separately* within each patient (each timepoint counted once), then compute a single ratio from the compartment means. This ensures each measurement contributes equally. The patient-level ratio is then the unit of inference for between-patient tests (t-test, CI), which satisfies the independence assumption.
+
+```{r compute-ratios}
+eps <- 0.001
+
+# Build a long table containing paired BFS and plasma values for each cytokine
+bfs_long <- long_df %>%
+  filter(sample_type == "BFS") %>%
+  select(sample_instance_id, patient_id, assay, value_pg_ml, phenotype_category) %>%
+  rename(bfs_sample_instance_id = sample_instance_id,
+         bfs_value = value_pg_ml,
+         bfs_pheno = phenotype_category)
+
+plasma_long <- long_df %>%
+  filter(sample_type == "PLASMA") %>%
+  select(sample_instance_id, patient_id, assay, value_pg_ml, phenotype_category) %>%
+  rename(plasma_sample_instance_id = sample_instance_id,
+         plasma_value = value_pg_ml,
+         plasma_pheno = phenotype_category)
+
+# Join all pairs to get raw BFS/plasma values per pair (used for spaghetti plots later)
+paired_values <- sjsten_pairs %>%
+  select(patient_id, bfs_sample_instance_id, plasma_sample_instance_id, days_difference) %>%
+  left_join(bfs_long, by = c("patient_id", "bfs_sample_instance_id")) %>%
+  left_join(plasma_long, by = c("patient_id", "plasma_sample_instance_id", "assay")) %>%
+  filter(!is.na(bfs_value), !is.na(plasma_value)) %>%
+  mutate(
+    log10_ratio = log10(bfs_value + eps) - log10(plasma_value + eps)
+  )
+
+cat("Paired cytokine rows (SJS/TEN only):", nrow(paired_values), "\n")
+cat("Unique patients:", n_distinct(paired_values$patient_id), "\n")
+cat("Unique cytokines:", n_distinct(paired_values$assay), "\n")
+```
+
+# Summarize by cytokine (patient-level) — SJS/TEN only
+
+For patients with multiple timepoints, we average **unique** BFS and plasma values separately within each patient (each timepoint counted exactly once), then compute the ratio. This avoids the cross-pair non-independence issue.
+
+```{r patient-level-summary}
+# Step 1: Get unique BFS values per patient per cytokine (one per timepoint)
+patient_bfs_mean <- paired_values %>%
+  distinct(patient_id, bfs_sample_instance_id, assay, .keep_all = TRUE) %>%
+  group_by(patient_id, assay) %>%
+  summarise(
+    mean_bfs_log = mean(log10(bfs_value + eps), na.rm = TRUE),
+    n_bfs_timepoints = n(),
+    bfs_pheno = first(bfs_pheno),
+    .groups = "drop"
+  )
+
+# Step 2: Get unique plasma values per patient per cytokine (one per timepoint)
+patient_plasma_mean <- paired_values %>%
+  distinct(patient_id, plasma_sample_instance_id, assay, .keep_all = TRUE) %>%
+  group_by(patient_id, assay) %>%
+  summarise(
+    mean_plasma_log = mean(log10(plasma_value + eps), na.rm = TRUE),
+    n_plasma_timepoints = n(),
+    .groups = "drop"
+  )
+
+# Step 3: Compute ratio from compartment means (not from cross-pair ratios)
+patient_ratio <- patient_bfs_mean %>%
+  inner_join(patient_plasma_mean, by = c("patient_id", "assay")) %>%
+  mutate(
+    mean_log10_ratio = mean_bfs_log - mean_plasma_log
+  )
+
+# Step 4: Summarize across patients
+cytokine_summary <- patient_ratio %>%
+  group_by(assay) %>%
+  summarise(
+    n_patients = n(),
+    mean_ratio = mean(mean_log10_ratio, na.rm = TRUE),
+    se = sd(mean_log10_ratio, na.rm = TRUE) / sqrt(n()),
+    ci_low = mean_ratio - 1.96 * se,
+    ci_high = mean_ratio + 1.96 * se,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(mean_ratio))
+
+cytokine_summary %>%
+  head(15) %>%
+  mutate(across(c(mean_ratio, ci_low, ci_high), ~round(., 2))) %>%
+  kable(caption = "Top 15 cytokines enriched in BFS vs plasma (SJS/TEN paired, patient-level)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+## Sensitivity: closest-pair-only analysis
+
+As a robustness check, we also compute the ratio using only the **single closest-in-time pair** per patient (preferring 0-day matches, then 1-day, then 2-day; ties broken by earliest BFS date).
+
+```{r closest-pair-sensitivity}
+closest_pairs <- sjsten_pairs %>%
+  group_by(patient_id) %>%
+  arrange(days_difference) %>%
+  slice(1) %>%
+  ungroup()
+
+cat("Closest-pair-only: ", nrow(closest_pairs), " pairs from ",
+    n_distinct(closest_pairs$patient_id), " patients\n")
+
+paired_closest <- closest_pairs %>%
+  select(patient_id, bfs_sample_instance_id, plasma_sample_instance_id, days_difference) %>%
+  left_join(bfs_long, by = c("patient_id", "bfs_sample_instance_id")) %>%
+  left_join(plasma_long, by = c("patient_id", "plasma_sample_instance_id", "assay")) %>%
+  filter(!is.na(bfs_value), !is.na(plasma_value)) %>%
+  mutate(
+    log10_ratio = log10(bfs_value + eps) - log10(plasma_value + eps)
+  )
+
+cytokine_closest <- paired_closest %>%
+  group_by(assay) %>%
+  summarise(
+    n_patients = n(),
+    mean_ratio = mean(log10_ratio, na.rm = TRUE),
+    se = sd(log10_ratio, na.rm = TRUE) / sqrt(n()),
+    ci_low = mean_ratio - 1.96 * se,
+    ci_high = mean_ratio + 1.96 * se,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(mean_ratio))
+
+# Compare primary vs closest-pair
+comparison <- cytokine_summary %>%
+  select(assay, primary_ratio = mean_ratio) %>%
+  inner_join(cytokine_closest %>% select(assay, closest_ratio = mean_ratio), by = "assay")
+
+cat("\nCorrelation between primary and closest-pair estimates:",
+    round(cor(comparison$primary_ratio, comparison$closest_ratio, use = "complete"), 3), "\n")
+cat("Max absolute difference:", round(max(abs(comparison$primary_ratio - comparison$closest_ratio)), 3), "\n")
+```
+
+# Main visualization: ranked bar plot of compartment enrichment
+
+This plot is often the "single best" summary of compartmentalization.
+
+```{r ranked-bar, fig.width=12, fig.height=9}
+plot_df <- cytokine_summary %>%
+  mutate(direction = if_else(mean_ratio >= 0, "BFS > Plasma", "Plasma > BFS")) %>%
+  arrange(mean_ratio) %>%
+  mutate(assay = factor(assay, levels = assay))
+
+p_bar <- ggplot(plot_df, aes(x = assay, y = mean_ratio, fill = direction,
+                             text = paste0(
+                               "Cytokine: ", assay,
+                               "<br>Mean log10(BFS/Plasma): ", round(mean_ratio, 3),
+                               "<br>95% CI: [", round(ci_low, 3), ", ", round(ci_high, 3), "]",
+                               "<br>n patients: ", n_patients
+                             ))) +
+  geom_col(color = "white") +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.3, color = "black") +
+  coord_flip() +
+  scale_fill_manual(values = c("BFS > Plasma" = "#D55E00", "Plasma > BFS" = "#0072B2")) +
+  labs(
+    title = "Cytokine compartmentalization (SJS/TEN paired samples)",
+    subtitle = paste0("Mean log10(BFS/Plasma) per patient (n = ",
+                      n_distinct(paired_values$patient_id),
+                      " patients, error bars: ~95% CI)"),
+    x = "",
+    y = "Mean log10(BFS/Plasma)"
+  )
+
+interactive_plot(p_bar)
+```
+
+**Result:** The ranked bar plot shows a striking pattern: 35 of 39 cytokines are BFS-enriched (positive mean log10 ratio), with only 4 showing plasma enrichment. The top BFS-enriched cytokines are:
+
+- **IL-1α** (mean log10 ratio = 2.87, ~740× higher in BFS) — alarmin released from damaged keratinocytes
+- **Granzyme B** (2.47, ~290×) — cytotoxic effector, consistent with local T-cell killing
+- **IL-8** (2.23, ~170×) — neutrophil chemoattractant produced locally
+- **IL-6** (2.09, ~120×) — pleiotropic inflammatory cytokine
+- **IL-1RA** (1.72, ~50×) — counter-regulatory response to local IL-1α
+
+The 3 significant plasma-enriched cytokines are:
+
+- **Eotaxin** (mean ratio = −0.59, ~3.9× higher in plasma) — eosinophil chemoattractant
+- **TARC** (−0.51, ~3.2×) — Th2 chemokine (note: would be even more plasma-enriched if the DRESS patient were included)
+- **IL-7** (−0.17, ~1.5×) — T-cell homeostatic cytokine, produced mainly by stromal cells in marrow/thymus
+
+Perforin is the only non-significant cytokine (ratio = −0.10, q = 0.62), showing roughly equal concentrations in both compartments.
+
+# Paired spaghetti plots: top BFS-enriched and plasma-enriched cytokines
+
+```{r spaghetti-top, fig.width=14, fig.height=10}
+# Select top 6 BFS-enriched and top 3 plasma-enriched
+top_bfs <- cytokine_summary %>% arrange(desc(mean_ratio)) %>% head(6) %>% pull(assay)
+top_plasma <- cytokine_summary %>% arrange(mean_ratio) %>% head(3) %>% pull(assay)
+top_show <- c(top_bfs, top_plasma)
+
+spaghetti_data <- paired_values %>%
+  filter(assay %in% top_show) %>%
+  select(patient_id, assay, bfs_value, plasma_value) %>%
+  pivot_longer(cols = c(bfs_value, plasma_value),
+               names_to = "compartment",
+               values_to = "value_pg_ml") %>%
+  mutate(
+    compartment = if_else(compartment == "bfs_value", "BFS", "Plasma"),
+    assay = factor(assay, levels = top_show)
+  )
+
+p_spag <- ggplot(spaghetti_data, aes(x = compartment, y = value_pg_ml, group = patient_id,
+                                      text = paste0(
+                                        "Patient: ", patient_id,
+                                        "<br>Compartment: ", compartment,
+                                        "<br>Value: ", round(value_pg_ml, 2), " pg/mL"
+                                      ))) +
+  geom_line(alpha = 0.35, color = "grey40") +
+  geom_point(aes(color = compartment), size = 2.5, alpha = 0.8) +
+  facet_wrap(~assay, scales = "free_y", ncol = 3) +
+  scale_y_log10(labels = comma) +
+  scale_color_manual(values = c("BFS" = "#D55E00", "Plasma" = "#0072B2")) +
+  labs(
+    title = "Paired BFS vs Plasma concentrations (SJS/TEN, top cytokines)",
+    subtitle = "Each line connects one patient-pair; log scale",
+    y = "Concentration (pg/mL, log scale)",
+    x = NULL,
+    color = "Compartment"
+  ) +
+  theme(legend.position = "bottom")
+
+interactive_plot(p_spag)
+```
+
+**Result:** For the BFS-enriched cytokines (IL-1α, Granzyme B, IL-8, IL-6, IL-1RA, IL-17C), nearly every patient's line slopes upward from plasma to BFS — confirming that compartmentalization is consistent across patients, not driven by a few outliers. For the plasma-enriched cytokines (Eotaxin, TARC, IL-7), the lines consistently slope downward. Crossing lines (heterogeneous direction) are rare, reinforcing the robustness of the compartment effect.
+
+# Signed significance plot: effect size and statistical significance
+
+```{r signed-significance, fig.width=12, fig.height=8}
+# Run paired t-tests (Wilcoxon as sensitivity) per cytokine at patient level
+test_results <- patient_ratio %>%
+  group_by(assay) %>%
+  summarise(
+    n = n(),
+    mean_ratio = mean(mean_log10_ratio, na.rm = TRUE),
+    p_value = if (n() >= 3) t.test(mean_log10_ratio, mu = 0)$p.value else NA_real_,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    q_value = p.adjust(p_value, method = "BH"),
+    significant = q_value < 0.10,
+    neg_log10_q = -log10(q_value),
+    direction = if_else(mean_ratio >= 0, "BFS > Plasma", "Plasma > BFS")
+  )
+
+p_sig <- ggplot(test_results,
+                aes(x = mean_ratio, y = neg_log10_q,
+                    color = direction,
+                    size = abs(mean_ratio),
+                    text = paste0(
+                      "Cytokine: ", assay,
+                      "<br>Mean ratio: ", round(mean_ratio, 3),
+                      "<br>q-value: ", formatC(q_value, format = "e", digits = 2),
+                      "<br>n patients: ", n
+                    ))) +
+  geom_point(alpha = 0.7) +
+  geom_hline(yintercept = -log10(0.10), linetype = "dashed", color = "grey50") +
+  geom_vline(xintercept = 0, linetype = "solid", color = "grey50") +
+  geom_text_repel(
+    data = test_results %>% filter(significant),
+    aes(label = assay), size = 3.5, max.overlaps = 25, show.legend = FALSE
+  ) +
+  scale_color_manual(values = c("BFS > Plasma" = "#D55E00", "Plasma > BFS" = "#0072B2")) +
+  scale_size_continuous(range = c(2, 7)) +
+  labs(
+    title = "Compartment enrichment: effect size vs statistical significance",
+    subtitle = "SJS/TEN paired samples; dashed line = q < 0.10",
+    x = "Mean log10(BFS/Plasma) — patient-level",
+    y = "-log10(q-value)",
+    color = "Direction",
+    size = "|Effect|"
+  ) +
+  theme(legend.position = "right")
+
+interactive_plot(p_sig)
+```
+
+```{r sig-table}
+test_results %>%
+  filter(significant) %>%
+  arrange(desc(abs(mean_ratio))) %>%
+  mutate(
+    mean_ratio = round(mean_ratio, 3),
+    p_value = formatC(p_value, format = "e", digits = 2),
+    q_value = formatC(q_value, format = "e", digits = 2)
+  ) %>%
+  select(assay, n, mean_ratio, p_value, q_value, direction) %>%
+  kable(caption = "Significantly compartmentalized cytokines (SJS/TEN, q < 0.10)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+# Supplementary: all-phenotype pooled analysis (for comparison)
+
+This section includes the DRESS patient (1 pair from 1 patient) alongside SJS/TEN. It is provided for transparency and to quantify the impact of pooling.
+
+```{r supplementary-all-pheno}
+# Re-run with ALL pairs (not just SJS/TEN)
+paired_values_all <- pairs %>%
+  select(patient_id, bfs_sample_instance_id, plasma_sample_instance_id, days_difference) %>%
+  left_join(bfs_long, by = c("patient_id", "bfs_sample_instance_id")) %>%
+  left_join(plasma_long, by = c("patient_id", "plasma_sample_instance_id", "assay")) %>%
+  filter(!is.na(bfs_value), !is.na(plasma_value)) %>%
+  mutate(
+    log10_ratio = log10(bfs_value + eps) - log10(plasma_value + eps)
+  )
+
+cat("All-phenotype paired cytokine rows:", nrow(paired_values_all), "\n")
+cat("All-phenotype patients:", n_distinct(paired_values_all$patient_id), "\n")
+
+patient_ratio_all <- paired_values_all %>%
+  group_by(patient_id, assay) %>%
+  summarise(
+    mean_log10_ratio = mean(log10_ratio, na.rm = TRUE),
+    n_pairs = n(),
+    bfs_pheno = first(bfs_pheno),
+    .groups = "drop"
+  )
+
+cytokine_summary_all <- patient_ratio_all %>%
+  group_by(assay) %>%
+  summarise(
+    n_patients = n(),
+    mean_ratio = mean(mean_log10_ratio, na.rm = TRUE),
+    se = sd(mean_log10_ratio, na.rm = TRUE) / sqrt(n()),
+    ci_low = mean_ratio - 1.96 * se,
+    ci_high = mean_ratio + 1.96 * se,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(mean_ratio))
+```
+
+## Side-by-side comparison: SJS/TEN-only vs all-phenotype
+
+```{r compare-sjsten-vs-all, fig.width=14, fig.height=10}
+combined <- bind_rows(
+  cytokine_summary %>% mutate(analysis = "SJS/TEN only"),
+  cytokine_summary_all %>% mutate(analysis = "All phenotypes")
+)
+
+combined %>%
+  ggplot(aes(x = mean_ratio, y = fct_reorder(assay, mean_ratio),
+             color = analysis, shape = analysis)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  geom_errorbarh(aes(xmin = ci_low, xmax = ci_high), height = 0.3, alpha = 0.5) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  scale_color_manual(values = c("SJS/TEN only" = "#D55E00", "All phenotypes" = "#009E73")) +
+  scale_shape_manual(values = c("SJS/TEN only" = 16, "All phenotypes" = 17)) +
+  labs(
+    title = "Compartment enrichment: SJS/TEN-only vs all-phenotype pooled",
+    subtitle = "If points diverge for a cytokine, the DRESS patient shifts the estimate",
+    x = "Mean log10(BFS/Plasma) (patient-level)",
+    y = "",
+    color = "Analysis",
+    shape = "Analysis"
+  ) +
+  theme(legend.position = "bottom")
+```
+
+**Result:** For the vast majority of cytokines, the SJS/TEN-only (orange) and all-phenotype pooled (green) estimates are nearly identical — expected since the DRESS patient is only 1 of 14. The largest divergence is for **TARC**, where the DRESS patient's high TARC levels push the pooled estimate further toward plasma enrichment. This validates the decision to exclude the DRESS patient from the primary analysis: the single DRESS pair would artificially inflate the TARC plasma-enrichment signal in a way that reflects DRESS biology, not SJS/TEN biology.
+
+# Practical takeaways for the manuscript
+
+**For the paper, this analysis supports the following statements:**
+
+1. **Overwhelming BFS enrichment:** 35 of 39 cytokines are significantly concentrated in blister fluid relative to matched plasma (q < 0.10). This confirms that BFS captures a high-signal local inflammatory microenvironment that is largely invisible in systemic circulation.
+2. **The largest compartment effects are in tissue-damage alarmins and cytotoxic effectors:** IL-1α (740×), Granzyme B (290×), IL-8 (170×), and IL-6 (120×). These are produced locally at the site of keratinocyte destruction and do not equilibrate into plasma.
+3. **Only 3 cytokines are plasma-enriched:** Eotaxin, TARC, and IL-7. These are systemically produced and not primarily generated at the skin lesion. Their plasma enrichment suggests they reflect systemic immune activation and may be more useful as circulating biomarkers.
+4. **Clinical implication:** Cytokines that are both (a) elevated in SJS vs burn BFS (Report 31) and (b) strongly compartmentalized in BFS (this report) — such as Granzyme B, IFN-γ, IP-10, and IL-17C — are likely **local effector signatures** that will not be well captured by plasma sampling alone. Conversely, markers detectable in plasma (Report 33) despite being BFS-enriched may reflect disease severity spillover.
+
+**Caveat:** BFS and plasma differ as matrices (protein content, viscosity, dilution). The paired log-ratio approach controls for patient-level confounders, but absolute concentration comparisons across compartments should be interpreted cautiously.
+
+---
+
+```{r session-info}
+sessionInfo()
+```

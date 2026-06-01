@@ -1,0 +1,401 @@
+---
+title: "MSD Cytokine Analysis (FINAL): BFS SJS/TEN vs Other Phenotypes (Exploratory)"
+subtitle: "Do other SCAR phenotypes share the SJS/TEN blister fluid signature?"
+author: "Amir Asiaee"
+date: "`r format(Sys.time(), '%B %d, %Y at %I:%M %p')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 11,
+  fig.height = 6
+)
+```
+
+# Executive summary
+
+This report explores whether other SCAR phenotypes have BFS cytokine profiles similar to or distinct from SJS/TEN.
+
+**Bottom line:** The cohort has very limited BFS from non-SJS/non-burn phenotypes — DRESS has only 2 BFS samples, and EM, FDE, and OTHER have 1 each. This means **no phenotype besides BURN has sufficient sample size (n ≥ 5) for statistical comparison**. The only testable BFS comparison is SJS/TEN vs BURN, which is already the primary analysis in Report 31. The heatmap visualizations confirm that SJS/TEN and burn samples form distinct clusters, and the few non-burn/non-SJS samples are too sparse to draw conclusions about shared vs. unique SCAR biology.
+
+**For repeated BFS sampling:** 5 SJS/TEN patients have 2 BFS samples each, spanning 1–3 days apart. The short time gaps confirm that BFS is best treated as a cross-sectional snapshot of local biology.
+
+**Practical conclusion:** This report is a negative/descriptive result — "other phenotype" BFS comparisons are not feasible in this cohort. It should be framed in the paper as a limitation and a direction for future multi-phenotype BFS collection.
+
+**What came before:** Report 31 is the definitive BFS comparison (SJS vs burn). This report checks whether additional phenotype comparisons are possible (they are not).
+
+# Why this report exists
+
+Chelsea's requested comparisons included:
+
+> **Are there specific cytokine profiles and differences between SJS/TEN BFS and BFS from other phenotypes?**
+
+We already have a dedicated mechanistic BFS comparison against **burn BFS** (`reports/31_*`) because burns are our most informative "tissue damage control".
+
+This report is complementary and more exploratory:
+
+- it broadens BFS comparisons beyond burn to include other phenotypes with BFS data (e.g., DRESS, OTHER),
+- it shows whether any "SJS-like" BFS patterns appear in other SCAR phenotypes,
+- it explicitly checks how much repeated BFS sampling we have (and how close together those timepoints are).
+
+Important limitations up front:
+
+- BFS "other phenotype" sample sizes are typically small.
+- Some patients may contribute multiple BFS samples; we therefore include a **one-sample-per-patient** sensitivity view.
+
+# Load libraries and final outputs
+
+```{r load-libraries}
+library(tidyverse)
+library(ggplot2)
+library(ggrepel)
+library(pheatmap)
+library(RColorBrewer)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(plotly)
+
+theme_set(theme_bw(base_size = 12))
+
+# Helper: wrap ggplot in plotly for interactivity
+interactive_plot <- function(p, tooltip = "text") {
+  suppressWarnings(plotly::ggplotly(p, tooltip = tooltip))
+}
+```
+
+```{r load-data}
+long_df <- read_csv("../data/msd_long.csv", show_col_types = FALSE)
+
+samples <- long_df %>% distinct(sample_instance_id, .keep_all = TRUE)
+```
+
+# 1) What BFS phenotypes do we actually have?
+
+Before we talk about “SJS vs other phenotypes”, we should check whether those groups exist with meaningful n.
+
+```{r bfs-counts}
+bfs_counts <- samples %>%
+  filter(sample_type == "BFS") %>%
+  count(phenotype_category) %>%
+  arrange(desc(n))
+
+bfs_counts %>%
+  kable(caption = "BFS sample counts by phenotype category (final outputs)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result:** BFS sample counts by phenotype: SJS/TEN = 21, BURN = 21, DRESS = 2, EM = 1, FDE = 1, OTHER = 1. Only SJS/TEN and BURN meet the n ≥ 4 threshold for heatmap visualization, and only these two meet n ≥ 5 for statistical testing. DRESS, EM, FDE, and OTHER are too sparse for any inferential analysis.
+
+# 2) BFS-wide visualization across phenotypes (heatmap)
+
+Heatmaps are a good first look at whether BFS samples cluster by phenotype on a multi-cytokine pattern.
+
+We will:
+
+- restrict to BFS samples in the most common phenotype categories,
+- log-transform concentrations (because cytokines are heavy-tailed),
+- z-score per cytokine (so we see relative patterns rather than absolute scale).
+
+```{r bfs-heatmap-data}
+keep_groups <- bfs_counts %>%
+  filter(n >= 4) %>%  # keep small-ish groups for visualization; statistics handled separately
+  pull(phenotype_category)
+
+hm_df <- long_df %>%
+  filter(sample_type == "BFS", phenotype_category %in% keep_groups) %>%
+  distinct(sample_instance_id, assay, .keep_all = TRUE) %>%
+  mutate(log10_value = log10(value_pg_ml + 0.001))
+
+hm_wide <- hm_df %>%
+  select(sample_instance_id, phenotype_category, patient_id, assay, log10_value) %>%
+  pivot_wider(names_from = assay, values_from = log10_value)
+
+anno <- hm_wide %>%
+  select(sample_instance_id, phenotype_category, patient_id) %>%
+  as.data.frame()
+row.names(anno) <- anno$sample_instance_id
+
+mat <- hm_wide %>%
+  select(-sample_instance_id, -phenotype_category, -patient_id) %>%
+  as.data.frame()
+row.names(mat) <- hm_wide$sample_instance_id
+
+# z-score each cytokine (column-wise)
+mat_z <- scale(mat)
+
+cat("Heatmap samples:", nrow(mat_z), "\n")
+cat("Heatmap cytokines:", ncol(mat_z), "\n")
+```
+
+```{r bfs-heatmap, fig.width=12, fig.height=10}
+group_colors <- setNames(
+  brewer.pal(max(3, min(length(unique(anno$phenotype_category)), 8)), "Set2"),
+  sort(unique(anno$phenotype_category))
+)
+
+pheatmap(
+  t(mat_z),
+  annotation_col = anno[, c("phenotype_category"), drop = FALSE],
+  annotation_colors = list(phenotype_category = group_colors),
+  show_colnames = FALSE,
+  fontsize_row = 8,
+  main = "BFS cytokine profiles across phenotypes (log10, z-scored)"
+)
+```
+
+**Result:** The heatmap shows only SJS/TEN and BURN (the two phenotypes with n ≥ 4). SJS/TEN and burn samples form distinct blocks, replicating the pattern from Report 31. Without DRESS or other SCAR phenotypes represented at adequate sample sizes, no cross-phenotype pattern can be assessed here.
+
+# 3) Targeted tests: SJS/TEN BFS vs each other BFS phenotype (when powered)
+
+For publication, we generally want:
+
+- a primary mechanistic BFS comparison (SJS vs burn) — handled in `reports/31_*`
+- plus limited additional BFS comparisons if sample sizes support it.
+
+Here we test **SJS/TEN BFS** vs each other phenotype group that has at least `min_n = 5` BFS samples.
+
+We use:
+
+- Wilcoxon rank-sum per cytokine
+- BH-FDR across cytokines, within each comparison
+- log2 fold-change of medians (directionality)
+
+```{r bfs-phenotype-tests}
+min_n <- 5
+
+eligible <- samples %>%
+  filter(sample_type == "BFS") %>%
+  count(phenotype_category) %>%
+  filter(n >= min_n) %>%
+  pull(phenotype_category)
+
+cat("Eligible BFS phenotypes for testing (n >= ", min_n, "): ", paste(eligible, collapse = ", "), "\n", sep = "")
+
+test_df <- hm_df %>% filter(phenotype_category %in% eligible)
+
+if (!("SJS/TEN" %in% eligible)) {
+  cat("SJS/TEN does not meet minimum n threshold for testing; aborting inferential section.\n")
+} else {
+  others <- setdiff(eligible, "SJS/TEN")
+
+  compare_one <- function(df, assay_name, other_group) {
+    sjs <- df %>% filter(phenotype_category == "SJS/TEN", assay == assay_name) %>% pull(value_pg_ml)
+    oth <- df %>% filter(phenotype_category == other_group, assay == assay_name) %>% pull(value_pg_ml)
+    if (length(sjs) < 3 || length(oth) < 3) return(NULL)
+    w <- wilcox.test(sjs, oth)
+    tibble(
+      other_group = other_group,
+      assay = assay_name,
+      n_sjs = length(sjs),
+      n_other = length(oth),
+      median_sjs = median(sjs, na.rm = TRUE),
+      median_other = median(oth, na.rm = TRUE),
+      log2_fc = log2(median_sjs / median_other),
+      p_value = w$p.value
+    )
+  }
+
+  assays <- sort(unique(test_df$assay))
+  res_all <- map_dfr(others, function(g) {
+    map_dfr(assays, ~compare_one(test_df, .x, g)) %>%
+      mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+      arrange(p_value)
+  })
+
+  res_all %>%
+    group_by(other_group) %>%
+    summarise(
+      cytokines_tested = n(),
+      n_fdr_005 = sum(p_adj < 0.05, na.rm = TRUE),
+      n_fdr_010 = sum(p_adj < 0.10, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    kable(caption = "SJS/TEN BFS vs other BFS phenotypes: number of significant cytokines") %>%
+    kable_styling(full_width = FALSE)
+
+  res_all %>%
+    group_by(other_group) %>%
+    slice_head(n = 10) %>%
+    ungroup() %>%
+    mutate(
+      across(c(median_sjs, median_other), ~round(., 3)),
+      log2_fc = round(log2_fc, 2),
+      p_value = format(p_value, scientific = TRUE, digits = 2),
+      p_adj = format(p_adj, scientific = TRUE, digits = 2)
+    ) %>%
+    kable(caption = "Top 10 cytokines per comparison (SJS/TEN BFS vs other BFS groups)") %>%
+    kable_styling(full_width = FALSE)
+}
+```
+
+**Result:** The only comparison with sufficient sample size is SJS/TEN vs BURN — yielding 11 significant at FDR < 0.05, 13 at FDR < 0.10, identical to Report 31. No other phenotype has n ≥ 5 BFS samples, so no additional comparisons are run. The question of whether other SCAR phenotypes share the SJS/TEN BFS signature remains unanswered in this dataset and requires future cohorts with systematic BFS collection from DRESS, EM, and other drug reactions.
+
+# 4) Sensitivity: one BFS sample per patient
+
+Repeated sampling can inflate “n” if we treat samples as independent.
+
+For a sensitivity check, we’ll take **one BFS sample per patient** (earliest by days_post_onset when available) and repeat the heatmap visualization.
+
+```{r one-per-patient}
+one_bfs <- hm_df %>%
+  group_by(patient_id, assay) %>%
+  arrange(days_post_onset, sample_instance_id) %>%
+  slice(1) %>%
+  ungroup()
+
+one_wide <- one_bfs %>%
+  select(sample_instance_id, phenotype_category, patient_id, assay, log10_value) %>%
+  pivot_wider(names_from = assay, values_from = log10_value)
+
+anno2 <- one_wide %>%
+  select(sample_instance_id, phenotype_category, patient_id) %>%
+  as.data.frame()
+row.names(anno2) <- anno2$sample_instance_id
+
+mat2 <- one_wide %>%
+  select(-sample_instance_id, -phenotype_category, -patient_id) %>%
+  as.data.frame()
+row.names(mat2) <- one_wide$sample_instance_id
+
+mat2_z <- scale(mat2)
+
+cat("One-per-patient BFS samples:", nrow(mat2_z), "\n")
+```
+
+```{r one-per-patient-heatmap, fig.width=12, fig.height=10}
+pheatmap(
+  t(mat2_z),
+  annotation_col = anno2[, c("phenotype_category"), drop = FALSE],
+  annotation_colors = list(phenotype_category = group_colors),
+  show_colnames = FALSE,
+  fontsize_row = 8,
+  main = "BFS cytokine profiles across phenotypes (one BFS per patient; log10, z-scored)"
+)
+```
+
+**Result:** The one-per-patient heatmap retains the same SJS/TEN vs BURN clustering pattern, confirming that repeated BFS sampling does not drive the observed phenotype separation. This is consistent with the one-per-patient sensitivity result in Report 31.
+
+# 5) How repeated are BFS samples in SJS/TEN?
+
+Meeting notes suggested BFS samples are usually close together in time (within days), limiting longitudinal BFS analysis.
+
+We can quantify that here.
+
+```{r bfs-repeat-coverage}
+bfs_sample_meta <- samples %>%
+  filter(sample_type == "BFS") %>%
+  select(sample_instance_id, patient_id, phenotype_category, days_post_onset)
+
+bfs_per_patient <- bfs_sample_meta %>%
+  group_by(patient_id) %>%
+  summarise(
+    n_bfs = n(),
+    min_day = min(days_post_onset, na.rm = TRUE),
+    max_day = max(days_post_onset, na.rm = TRUE),
+    span_days = max_day - min_day,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_bfs), desc(span_days))
+
+bfs_per_patient %>%
+  count(n_bfs) %>%
+  kable(caption = "How many BFS samples per patient (all phenotypes)?") %>%
+  kable_styling(full_width = FALSE)
+
+# Focus on SJS/TEN BFS
+bfs_per_patient_sjs <- bfs_sample_meta %>%
+  filter(phenotype_category == "SJS/TEN") %>%
+  group_by(patient_id) %>%
+  summarise(
+    n_bfs = n(),
+    min_day = min(days_post_onset, na.rm = TRUE),
+    max_day = max(days_post_onset, na.rm = TRUE),
+    span_days = max_day - min_day,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_bfs), desc(span_days))
+
+bfs_per_patient_sjs %>%
+  count(n_bfs) %>%
+  kable(caption = "SJS/TEN only: how many BFS samples per patient?") %>%
+  kable_styling(full_width = FALSE)
+
+bfs_per_patient_sjs %>%
+  head(15) %>%
+  kable(caption = "SJS/TEN BFS: patients with the most BFS sampling (top 15)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result:** Among SJS/TEN patients, 12 have 1 BFS sample and 5 have 2 BFS samples. The 5 repeated-BFS patients have BFS spans of only 1–3 days (e.g., day 3→4, day 1→4, day 5→7, day 3→5, day 5→6). This confirms that BFS in this cohort is best treated as a **cross-sectional snapshot of local inflammatory biology** rather than a longitudinal biomarker. The short time gaps make within-patient BFS trajectories uninformative for studying temporal dynamics.
+
+# 6) Optional: BFS trajectories for patients with repeated BFS samples
+
+If any SJS/TEN patients have repeated BFS sampling, we can visualize selected cytokines over the short BFS time span.
+
+```{r bfs-trajectories}
+repeat_ids <- bfs_per_patient_sjs %>% filter(n_bfs >= 2) %>% pull(patient_id)
+
+if (length(repeat_ids) == 0) {
+  cat("No SJS/TEN patients with repeated BFS samples.\n")
+} else {
+  cat("SJS/TEN patients with repeated BFS samples:", length(repeat_ids), "\n")
+
+  key <- c("IL-1α", "IL-6", "IL-8", "IP-10", "Granzyme B")
+  plot_df <- hm_df %>%
+    filter(phenotype_category == "SJS/TEN", patient_id %in% repeat_ids, assay %in% key) %>%
+    mutate(log10_value = log10(value_pg_ml + 0.001))
+
+  p_traj <- ggplot(plot_df, aes(x = days_post_onset, y = log10_value, color = patient_id,
+                                text = paste0(
+                                  "Patient: ", patient_id,
+                                  "<br>Day: ", days_post_onset,
+                                  "<br>Value: ", round(10^log10_value - 0.001, 2), " pg/mL"
+                                ))) +
+    geom_line(alpha = 0.7) +
+    geom_point(size = 2.5) +
+    facet_wrap(~assay, scales = "free_y", ncol = 3) +
+    labs(
+      title = "SJS/TEN BFS short-term trajectories (only patients with repeated BFS)",
+      subtitle = "Hover for patient and value details",
+      x = "Days post-onset",
+      y = "log10(pg/mL + 0.001)",
+      color = "Patient"
+    )
+
+  interactive_plot(p_traj)
+}
+```
+
+**Result:** Five SJS/TEN patients have repeated BFS (2 samples each, 1–3 days apart). With such short time spans, the trajectory lines are essentially flat or show minor within-measurement variability. These plots confirm that BFS sampling in this cohort does not support longitudinal analysis — the repeated samples represent near-replicates rather than meaningful time courses.
+
+# 7) Practical manuscript framing
+
+**For the paper, this report provides important negative/descriptive framing:**
+
+1. **BFS from other SCAR phenotypes is essentially absent** in this cohort: DRESS has only 2 samples, EM/FDE/OTHER have 1 each. No non-burn phenotype has enough BFS for statistical comparison with SJS/TEN.
+2. **The primary mechanistic BFS comparison remains SJS/TEN vs BURN** (Report 31), which is well-powered (21 vs 21 samples) and strongly significant.
+3. **BFS repeated sampling is tightly clustered** (1–3 days between samples for the 5 patients with duplicates), confirming that BFS captures a **snapshot of local inflammatory milieu** rather than a time course.
+4. **Future directions:** Multi-phenotype BFS collection (especially DRESS and EM) in prospective cohorts would enable the cross-phenotype BFS comparison that this dataset cannot support. This is a clear gap for the discussion section.
+
+```{r takeaways, echo=FALSE, results='asis'}
+cat("**Quick numbers (final outputs):**\n\n")
+cat("- BFS samples (all phenotypes): ", sum(samples$sample_type == "BFS"), "\n", sep = "")
+cat("- BFS phenotypes with n ≥ 5: ", paste(eligible, collapse = ", "), "\n\n", sep = "")
+
+if (length(setdiff(keep_groups, eligible)) > 0) {
+  cat("**Underpowered BFS phenotypes (n < 5):** ", paste(setdiff(keep_groups, eligible), collapse = ", "), "\n", sep = "")
+}
+```

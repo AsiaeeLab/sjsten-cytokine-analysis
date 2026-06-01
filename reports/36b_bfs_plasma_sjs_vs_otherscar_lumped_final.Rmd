@@ -1,0 +1,368 @@
+---
+title: "MSD Cytokine Analysis (FINAL): SJS/TEN vs Other SCAR (Lumped)"
+subtitle: "BFS and plasma comparisons with all other SCAR phenotypes pooled into one group"
+author: "Amir Asiaee"
+date: "`r format(Sys.time(), '%B %d, %Y at %I:%M %p')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 11,
+  fig.height = 6
+)
+```
+
+# Executive summary
+
+This report compares SJS/TEN to **all other SCAR phenotypes lumped together** (DRESS, EM, FDE, OTHER) in both BFS and plasma. Per Chelsea's request, we pool these small groups to increase statistical power for detecting SJS-specific signatures.
+
+**BFS comparison:** SJS/TEN BFS (n=21 samples from 16 patients) vs Other SCAR BFS (n=6 samples from 6 patients).
+
+**Plasma comparison:** SJS/TEN baseline plasma (n=15, ≤7 days post-onset) vs Other SCAR plasma (n=6 patients, earliest sample per patient).
+
+**Context:** Report 36 showed that individual other SCAR phenotypes had too few samples for comparison. Here we test whether the pooled group reveals any SJS-specific patterns.
+
+# Load libraries and data
+
+```{r load-libraries}
+library(tidyverse)
+library(ggplot2)
+library(ggrepel)
+library(pheatmap)
+library(RColorBrewer)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(plotly)
+
+theme_set(theme_bw(base_size = 12))
+
+interactive_plot <- function(p, tooltip = "text") {
+  suppressWarnings(plotly::ggplotly(p, tooltip = tooltip))
+}
+
+as_bool <- function(x) {
+  if (is.logical(x)) return(x)
+  if (is.numeric(x)) return(x == 1)
+  tolower(as.character(x)) %in% c("true", "t", "1", "yes", "y")
+}
+
+cliffs_delta <- function(x, y) {
+  x <- x[is.finite(x)]; y <- y[is.finite(y)]
+  if (length(x) < 3 || length(y) < 3) return(NA_real_)
+  mean(outer(x, y, function(a, b) sign(a - b)))
+}
+```
+
+```{r load-data}
+long_df <- read_csv("../data/msd_long.csv", show_col_types = FALSE)
+wide_df <- read_csv("../data/msd_wide.csv", show_col_types = FALSE)
+samples <- long_df %>% distinct(sample_instance_id, .keep_all = TRUE)
+```
+
+# 1) Sample inventory
+
+```{r sample-inventory}
+# Create lumped grouping
+samples_grouped <- samples %>%
+  mutate(
+    analysis_group = case_when(
+      phenotype_category == "SJS/TEN" ~ "SJS/TEN",
+      phenotype_category %in% c("DRESS", "EM", "FDE", "OTHER") ~ "Other SCAR",
+      TRUE ~ phenotype_category
+    )
+  )
+
+samples_grouped %>%
+  filter(analysis_group %in% c("SJS/TEN", "Other SCAR")) %>%
+  count(analysis_group, sample_type) %>%
+  pivot_wider(names_from = sample_type, values_from = n, values_fill = 0) %>%
+  kable(caption = "SJS/TEN vs Other SCAR (lumped): sample counts by compartment") %>%
+  kable_styling(full_width = FALSE)
+
+# Breakdown of Other SCAR
+samples_grouped %>%
+  filter(analysis_group == "Other SCAR") %>%
+  count(phenotype_category, sample_type) %>%
+  pivot_wider(names_from = sample_type, values_from = n, values_fill = 0) %>%
+  kable(caption = "Other SCAR breakdown by original phenotype") %>%
+  kable_styling(full_width = FALSE)
+```
+
+# 2) BFS comparison: SJS/TEN vs Other SCAR (lumped)
+
+```{r bfs-comparison}
+bfs_df <- long_df %>%
+  mutate(
+    analysis_group = case_when(
+      phenotype_category == "SJS/TEN" ~ "SJS/TEN",
+      phenotype_category %in% c("DRESS", "EM", "FDE", "OTHER") ~ "Other SCAR",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(analysis_group), sample_type == "BFS") %>%
+  distinct(sample_instance_id, assay, .keep_all = TRUE)
+
+cat("BFS samples:\n")
+cat("  SJS/TEN:", n_distinct(bfs_df$sample_instance_id[bfs_df$analysis_group == "SJS/TEN"]), "\n")
+cat("  Other SCAR:", n_distinct(bfs_df$sample_instance_id[bfs_df$analysis_group == "Other SCAR"]), "\n")
+```
+
+## 2.1 BFS Heatmap
+
+```{r bfs-heatmap, fig.width=12, fig.height=10}
+hm_wide <- bfs_df %>%
+  mutate(log10_value = log10(value_pg_ml + 0.001)) %>%
+  select(sample_instance_id, analysis_group, phenotype_category, assay, log10_value) %>%
+  pivot_wider(names_from = assay, values_from = log10_value)
+
+anno <- hm_wide %>%
+  select(sample_instance_id, analysis_group, phenotype_category) %>%
+  as.data.frame()
+row.names(anno) <- anno$sample_instance_id
+
+mat <- hm_wide %>%
+  select(-sample_instance_id, -analysis_group, -phenotype_category) %>%
+  as.data.frame()
+row.names(mat) <- hm_wide$sample_instance_id
+
+mat_z <- scale(mat)
+
+group_colors <- list(
+  analysis_group = c("SJS/TEN" = "#B91414", "Other SCAR" = "#818689"),
+  phenotype_category = c("SJS/TEN" = "#B91414", "DRESS" = "#9467BD", "EM" = "#2CA02C",
+                          "FDE" = "#E377C2", "OTHER" = "#818689")
+)
+
+pheatmap(
+  t(mat_z),
+  annotation_col = anno[, c("analysis_group", "phenotype_category"), drop = FALSE],
+  annotation_colors = group_colors,
+  show_colnames = FALSE,
+  fontsize_row = 8,
+  main = "BFS: SJS/TEN vs Other SCAR (lumped; log10, z-scored)"
+)
+```
+
+## 2.2 BFS Wilcoxon tests
+
+```{r bfs-tests}
+assays <- sort(unique(bfs_df$assay))
+
+bfs_res <- bind_rows(map(assays, function(a) {
+  sjs <- bfs_df %>% filter(analysis_group == "SJS/TEN", assay == a) %>% pull(value_pg_ml)
+  oth <- bfs_df %>% filter(analysis_group == "Other SCAR", assay == a) %>% pull(value_pg_ml)
+  if (length(sjs) < 3 || length(oth) < 3) return(NULL)
+  tibble(
+    assay = a,
+    n_sjs = length(sjs),
+    n_other = length(oth),
+    median_sjs = median(sjs, na.rm = TRUE),
+    median_other = median(oth, na.rm = TRUE),
+    log2_fc = log2(median_sjs / median_other),
+    delta = cliffs_delta(sjs, oth),
+    p_value = wilcox.test(sjs, oth)$p.value
+  )
+}))
+
+if (nrow(bfs_res) > 0) {
+  bfs_res <- bfs_res %>%
+    mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+    arrange(p_value)
+
+  cat("BFS: Cytokines tested:", nrow(bfs_res), "\n")
+  cat("BFS: Significant at FDR < 0.05:", sum(bfs_res$p_adj < 0.05, na.rm = TRUE), "\n")
+  cat("BFS: Significant at FDR < 0.10:", sum(bfs_res$p_adj < 0.10, na.rm = TRUE), "\n")
+
+  bfs_res %>%
+    head(20) %>%
+    mutate(
+      across(c(median_sjs, median_other), ~round(., 3)),
+      log2_fc = round(log2_fc, 2),
+      delta = round(delta, 3),
+      p_value = format(p_value, scientific = TRUE, digits = 2),
+      p_adj = format(p_adj, scientific = TRUE, digits = 2)
+    ) %>%
+    kable(caption = "BFS: SJS/TEN vs Other SCAR (lumped) — all cytokines ranked by p-value") %>%
+    kable_styling(full_width = FALSE)
+} else {
+  cat("Insufficient samples for BFS comparison.\n")
+}
+```
+
+## 2.3 BFS Volcano plot
+
+```{r bfs-volcano, fig.width=12, fig.height=8}
+if (nrow(bfs_res) > 0) {
+  volc <- bfs_res %>%
+    mutate(
+      neg_log10_p = -log10(p_value),
+      significant = p_adj < 0.10,
+      label = if_else(significant | abs(log2_fc) > 2, assay, NA_character_)
+    )
+
+  p_volc <- ggplot(volc, aes(x = log2_fc, y = neg_log10_p,
+                               text = paste0("Cytokine: ", assay,
+                                             "<br>log2FC: ", round(log2_fc, 2),
+                                             "<br>FDR: ", format(p_adj, scientific = TRUE, digits = 2)))) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey50") +
+    geom_point(aes(color = significant, size = abs(delta)), alpha = 0.7) +
+    geom_text_repel(aes(label = label), max.overlaps = 25, size = 3) +
+    scale_color_manual(values = c("FALSE" = "grey60", "TRUE" = "#B91414")) +
+    scale_size_continuous(range = c(1.5, 5), guide = "none") +
+    labs(
+      title = "BFS: SJS/TEN vs Other SCAR (lumped)",
+      x = "log2 Fold Change (SJS/TEN / Other SCAR)",
+      y = "-log10(p-value)",
+      color = "FDR < 0.10"
+    )
+
+  interactive_plot(p_volc)
+}
+```
+
+# 3) Plasma comparison: SJS/TEN baseline vs Other SCAR plasma
+
+```{r plasma-comparison}
+plasma_df <- long_df %>%
+  mutate(
+    analysis_group = case_when(
+      as_bool(baseline_plasma_7d_earliest) & phenotype_category == "SJS/TEN" & sample_type == "PLASMA" ~ "SJS/TEN baseline",
+      phenotype_category %in% c("DRESS", "EM", "FDE", "OTHER") & sample_type == "PLASMA" ~ "Other SCAR plasma",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(analysis_group)) %>%
+  distinct(sample_instance_id, assay, .keep_all = TRUE)
+
+# One per patient for Other SCAR (earliest)
+other_one <- plasma_df %>%
+  filter(analysis_group == "Other SCAR plasma") %>%
+  group_by(patient_id, assay) %>%
+  arrange(days_post_onset, sample_instance_id) %>%
+  slice(1) %>%
+  ungroup()
+
+sjs_baseline <- plasma_df %>% filter(analysis_group == "SJS/TEN baseline")
+
+plasma_compare <- bind_rows(sjs_baseline, other_one)
+
+cat("Plasma samples:\n")
+cat("  SJS/TEN baseline:", n_distinct(sjs_baseline$patient_id), "patients\n")
+cat("  Other SCAR:", n_distinct(other_one$patient_id), "patients\n")
+```
+
+## 3.1 Plasma Wilcoxon tests
+
+```{r plasma-tests}
+plasma_res <- bind_rows(map(assays, function(a) {
+  sjs <- plasma_compare %>% filter(analysis_group == "SJS/TEN baseline", assay == a) %>% pull(value_pg_ml)
+  oth <- plasma_compare %>% filter(analysis_group == "Other SCAR plasma", assay == a) %>% pull(value_pg_ml)
+  if (length(sjs) < 3 || length(oth) < 3) return(NULL)
+  tibble(
+    assay = a,
+    n_sjs = length(sjs),
+    n_other = length(oth),
+    median_sjs = median(sjs, na.rm = TRUE),
+    median_other = median(oth, na.rm = TRUE),
+    log2_fc = log2(median_sjs / median_other),
+    delta = cliffs_delta(sjs, oth),
+    p_value = wilcox.test(sjs, oth)$p.value
+  )
+}))
+
+if (nrow(plasma_res) > 0) {
+  plasma_res <- plasma_res %>%
+    mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+    arrange(p_value)
+
+  cat("Plasma: Cytokines tested:", nrow(plasma_res), "\n")
+  cat("Plasma: Significant at FDR < 0.05:", sum(plasma_res$p_adj < 0.05, na.rm = TRUE), "\n")
+  cat("Plasma: Significant at FDR < 0.10:", sum(plasma_res$p_adj < 0.10, na.rm = TRUE), "\n")
+
+  plasma_res %>%
+    head(20) %>%
+    mutate(
+      across(c(median_sjs, median_other), ~round(., 3)),
+      log2_fc = round(log2_fc, 2),
+      delta = round(delta, 3),
+      p_value = format(p_value, scientific = TRUE, digits = 2),
+      p_adj = format(p_adj, scientific = TRUE, digits = 2)
+    ) %>%
+    kable(caption = "Plasma: SJS/TEN baseline vs Other SCAR — all cytokines ranked by p-value") %>%
+    kable_styling(full_width = FALSE)
+} else {
+  cat("Insufficient samples for plasma comparison.\n")
+}
+```
+
+## 3.2 Plasma Volcano plot
+
+```{r plasma-volcano, fig.width=12, fig.height=8}
+if (nrow(plasma_res) > 0) {
+  volc2 <- plasma_res %>%
+    mutate(
+      neg_log10_p = -log10(p_value),
+      significant = p_adj < 0.10,
+      label = if_else(significant | abs(log2_fc) > 2, assay, NA_character_)
+    )
+
+  p_volc2 <- ggplot(volc2, aes(x = log2_fc, y = neg_log10_p,
+                                 text = paste0("Cytokine: ", assay,
+                                               "<br>log2FC: ", round(log2_fc, 2),
+                                               "<br>FDR: ", format(p_adj, scientific = TRUE, digits = 2)))) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey50") +
+    geom_point(aes(color = significant, size = abs(delta)), alpha = 0.7) +
+    geom_text_repel(aes(label = label), max.overlaps = 25, size = 3) +
+    scale_color_manual(values = c("FALSE" = "grey60", "TRUE" = "#B91414")) +
+    scale_size_continuous(range = c(1.5, 5), guide = "none") +
+    labs(
+      title = "Plasma: SJS/TEN baseline vs Other SCAR (lumped)",
+      x = "log2 Fold Change (SJS/TEN / Other SCAR)",
+      y = "-log10(p-value)",
+      color = "FDR < 0.10"
+    )
+
+  interactive_plot(p_volc2)
+}
+```
+
+# 4) Summary
+
+```{r takeaways, echo=FALSE, results='asis'}
+cat("**Key numbers:**\n\n")
+cat("- SJS/TEN BFS: ", n_distinct(bfs_df$sample_instance_id[bfs_df$analysis_group == "SJS/TEN"]), " samples\n", sep = "")
+cat("- Other SCAR BFS (lumped): ", n_distinct(bfs_df$sample_instance_id[bfs_df$analysis_group == "Other SCAR"]), " samples\n", sep = "")
+cat("- SJS/TEN baseline plasma: ", n_distinct(sjs_baseline$patient_id), " patients\n", sep = "")
+cat("- Other SCAR plasma: ", n_distinct(other_one$patient_id), " patients\n\n", sep = "")
+
+if (nrow(bfs_res) > 0) {
+  cat("**BFS results:** ", sum(bfs_res$p_adj < 0.05, na.rm = TRUE), " cytokines at FDR < 0.05, ",
+      sum(bfs_res$p_adj < 0.10, na.rm = TRUE), " at FDR < 0.10\n\n", sep = "")
+}
+if (nrow(plasma_res) > 0) {
+  cat("**Plasma results:** ", sum(plasma_res$p_adj < 0.05, na.rm = TRUE), " cytokines at FDR < 0.05, ",
+      sum(plasma_res$p_adj < 0.10, na.rm = TRUE), " at FDR < 0.10\n\n", sep = "")
+}
+```
+
+**Interpretation:**
+
+1. By lumping DRESS + EM + FDE + OTHER into a single "Other SCAR" group (n=6), we achieve the minimum sample size for statistical testing, as Chelsea requested.
+2. However, pooling heterogeneous phenotypes means any significant differences reflect SJS/TEN vs a mixed bag of SCAR reactions, limiting biological interpretability.
+3. Compare BFS results here with Report 31 (SJS vs Burn) and plasma results with Report 33/33b (SJS vs Controls) to see which cytokines are SJS-specific vs shared across inflammatory conditions.
+4. These results remain exploratory given the small "Other SCAR" sample size.

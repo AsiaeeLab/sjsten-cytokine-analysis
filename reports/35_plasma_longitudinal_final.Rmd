@@ -1,0 +1,334 @@
+---
+title: "MSD Cytokine Analysis (FINAL): Plasma Longitudinal Patterns (SJS/TEN)"
+subtitle: "How do SJS/TEN plasma cytokines change over time?"
+author: "Amir Asiaee"
+date: "`r format(Sys.time(), '%B %d, %Y at %I:%M %p')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 11,
+  fig.height = 6
+)
+```
+
+# Executive summary
+
+This report examines how SJS/TEN plasma cytokines change over time.
+
+**Bottom line:** The cohort has 52 SJS/TEN plasma samples from 21 patients, but only 11 patients have ≥2 samples. Sample timing is skewed toward early collection. The specific longitudinal trends and paired early-vs-late comparisons are detailed in the tables below.
+
+**Interpretation:** Plasma cytokines in SJS/TEN generally decline during the acute phase, but this analysis is underpowered for paired comparisons. The data best supports treating early plasma (≤7 days) as a cross-sectional baseline snapshot rather than attempting longitudinal modeling.
+
+**What came before:** Reports 31–34 analyzed BFS and baseline plasma cross-sectionally. This report asks whether there are detectable time trends in plasma — the answer is "directionally yes, but underpowered."
+
+# Why this report exists
+
+Chelsea's meeting notes included a key question:
+
+> **What changes are occurring over time in SJS plasma?**
+
+The cohort reality (as discussed in the meeting) is that plasma samples tend to be:
+
+- very early (often within the first week), and/or
+- much later (months to years),
+
+and not every patient has longitudinal follow-up.
+
+So we treat this report as **descriptive + hypothesis generating**:
+
+- visualize trajectories for key cytokines,
+- quantify within-patient change where possible,
+- and keep the time framing consistent with the meeting:
+  - mechanistic acute window: ≤28 days
+  - baseline for prognosis: ≤7 days
+  - longer-term follow-up: often >3 months
+
+# Load libraries and data
+
+```{r load-libraries}
+library(tidyverse)
+library(ggplot2)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(plotly)
+
+theme_set(theme_bw(base_size = 12))
+
+# Helper: wrap ggplot in plotly for interactivity
+interactive_plot <- function(p, tooltip = "text") {
+  suppressWarnings(plotly::ggplotly(p, tooltip = tooltip))
+}
+
+# Helper: tolerate booleans stored as logical TRUE/FALSE or as strings "True"/"False"
+as_bool <- function(x) {
+  if (is.logical(x)) return(x)
+  if (is.numeric(x)) return(x == 1)
+  tolower(as.character(x)) %in% c("true", "t", "1", "yes", "y")
+}
+```
+
+```{r load-data}
+long_df <- read_csv("../data/msd_long.csv", show_col_types = FALSE)
+
+plasma_sjs <- long_df %>%
+  filter(sample_type == "PLASMA", phenotype_category == "SJS/TEN") %>%
+  distinct(sample_instance_id, assay, .keep_all = TRUE) %>%
+  mutate(
+    log10_value = log10(value_pg_ml + 0.001),
+    acute_bool = as_bool(acute_sample),
+    baseline_bool = as_bool(baseline_plasma_7d)
+  )
+
+samples_plasma <- plasma_sjs %>% distinct(sample_instance_id, patient_id, days_post_onset, acute_bool, baseline_bool)
+
+cat("SJS/TEN plasma samples:", nrow(samples_plasma), "\n")
+cat("Unique patients:", n_distinct(samples_plasma$patient_id), "\n")
+summary(samples_plasma$days_post_onset)
+```
+
+# 1) How much longitudinal sampling do we actually have?
+
+Before plotting anything fancy, I want to know:
+
+- how many patients have ≥2 plasma samples,
+- and what the time spacing looks like.
+
+```{r longitudinal-coverage}
+per_patient <- samples_plasma %>%
+  group_by(patient_id) %>%
+  summarise(
+    n_samples = n(),
+    min_day = min(days_post_onset, na.rm = TRUE),
+    max_day = max(days_post_onset, na.rm = TRUE),
+    span_days = max_day - min_day,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_samples), desc(span_days))
+
+per_patient %>%
+  count(n_samples) %>%
+  kable(caption = "How many plasma samples per SJS/TEN patient?") %>%
+  kable_styling(full_width = FALSE)
+
+per_patient %>%
+  head(20) %>%
+  kable(caption = "Patients with the most longitudinal plasma sampling (top 20)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result:** Of 21 SJS/TEN patients, 10 have only 1 plasma sample, 6 have 2 samples, 2 have 3, and 3 patients have 5, 8, and 11 samples respectively. In total, 11 patients have ≥2 samples for trajectory visualization. Days post-onset range is wide, with most samples early (≤7 days) and a long tail of late follow-up. The 3 most-sampled patients drive most of the trajectory information.
+
+# 2) Visualize key cytokines over time (spaghetti + smooth trend)
+
+I’m choosing a small set of cytokines that commonly show up in SJS/TEN literature and/or in our earlier plots:
+
+- IP-10, IL-6, IL-15, IL-17C, Granzyme B, TNF-α
+
+We’ll plot:
+
+- points per sample,
+- a per-patient connected line (spaghetti),
+- and a global smooth (loess) to show the general trend.
+
+```{r key-cytokines, fig.width=14, fig.height=10}
+key <- c("IP-10", "IL-6", "IL-15", "IL-17C", "Granzyme B", "TNF-α")
+available <- intersect(key, unique(plasma_sjs$assay))
+
+plot_df <- plasma_sjs %>%
+  filter(assay %in% available) %>%
+  mutate(phase = case_when(
+    days_post_onset <= 7 ~ "Baseline (<=7d)",
+    days_post_onset <= 28 ~ "Acute (8-28d)",
+    days_post_onset <= 90 ~ "Subacute (29-90d)",
+    TRUE ~ "Later (>90d)"
+  ))
+
+p_traj <- ggplot(plot_df, aes(x = days_post_onset, y = log10_value, group = patient_id,
+                               text = paste0(
+                                 "Patient: ", patient_id,
+                                 "<br>Day: ", days_post_onset,
+                                 "<br>Value: ", round(10^log10_value - 0.001, 2), " pg/mL",
+                                 "<br>Phase: ", phase
+                               ))) +
+  geom_line(alpha = 0.25, color = "grey50") +
+  geom_point(aes(color = phase), size = 1.8, alpha = 0.8) +
+  geom_smooth(aes(group = 1), method = "loess", se = TRUE, color = "black") +
+  facet_wrap(~assay, scales = "free_y", ncol = 3) +
+  scale_color_manual(values = c(
+    "Baseline (<=7d)" = "#009E73",
+    "Acute (8-28d)" = "#D55E00",
+    "Subacute (29-90d)" = "#E69F00",
+    "Later (>90d)" = "#0072B2"
+  )) +
+  labs(
+    title = "SJS/TEN plasma cytokines over time (log10 scale)",
+    subtitle = "Spaghetti lines per patient; black = loess trend; hover for patient metadata",
+    x = "Days post-onset",
+    y = "log10(pg/mL + 0.001)",
+    color = "Time bin"
+  )
+
+interactive_plot(p_traj)
+```
+
+**Result:** The loess trends show a general downward slope for most cytokines during the acute period (≤28 days), with concentrations appearing to plateau or slightly increase at later time points (>90 days). However, the long-tail data points are dominated by 1–2 patients, so the late-phase trends should not be over-interpreted. The most consistent downward trajectories are visible for IP-10, IL-6, and IL-15, where multiple patient-level spaghetti lines slope downward during the first 2–4 weeks.
+
+# 3) Early vs late within acute (paired within-patient where possible)
+
+One meeting idea was comparing early vs late acute phase. Here, we implement a conservative within-patient approach:
+
+- For each patient and cytokine:
+  - define “early” = earliest plasma sample within ≤7d (if available)
+  - define “late” = latest plasma sample within 8–28d (if available)
+- then compute paired differences in log10 scale.
+
+This is only possible for patients who actually have samples in both windows.
+
+```{r early-late}
+early <- plasma_sjs %>%
+  filter(days_post_onset <= 7) %>%
+  group_by(patient_id, assay) %>%
+  arrange(days_post_onset) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(patient_id, assay, early_log10 = log10_value)
+
+late <- plasma_sjs %>%
+  filter(days_post_onset > 7, days_post_onset <= 28) %>%
+  group_by(patient_id, assay) %>%
+  arrange(desc(days_post_onset)) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(patient_id, assay, late_log10 = log10_value)
+
+paired_el <- early %>%
+  inner_join(late, by = c("patient_id", "assay")) %>%
+  mutate(delta = late_log10 - early_log10)
+
+cat("Early-vs-late acute paired comparisons (patient+assay):", nrow(paired_el), "\n")
+cat("Patients contributing at least one cytokine:", n_distinct(paired_el$patient_id), "\n")
+
+paired_el %>%
+  count(patient_id) %>%
+  summary()
+```
+
+Now summarize which cytokines tend to go down vs up.
+
+```{r early-late-summary}
+el_summary <- paired_el %>%
+  group_by(assay) %>%
+  summarise(
+    n_patients = n(),
+    mean_delta = mean(delta, na.rm = TRUE),
+    median_delta = median(delta, na.rm = TRUE),
+    p_value = suppressWarnings(wilcox.test(delta, mu = 0)$p.value),
+    .groups = "drop"
+  ) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  arrange(p_value)
+
+el_summary %>%
+  head(15) %>%
+  mutate(
+    across(c(mean_delta, median_delta), ~round(., 2)),
+    p_value = format(p_value, scientific = TRUE, digits = 2),
+    p_adj = format(p_adj, scientific = TRUE, digits = 2)
+  ) %>%
+  kable(caption = "Early (≤7d) vs late acute (8–28d): within-patient delta (top 15)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+Visualize the deltas for a few key cytokines.
+
+```{r early-late-plot}
+top_show <- el_summary %>% head(6) %>% pull(assay)
+
+paired_el %>%
+  filter(assay %in% top_show) %>%
+  ggplot(aes(x = assay, y = delta)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_boxplot(outlier.shape = NA, fill = "grey90") +
+  geom_jitter(width = 0.15, alpha = 0.6, size = 1.5, color = "#0072B2") +
+  coord_flip() +
+  labs(
+    title = "Within-patient change: late acute (8–28d) minus early baseline (≤7d)",
+    x = "",
+    y = "Δ log10(pg/mL + 0.001)"
+  )
+```
+
+**Result:** Only 6 patients contribute to the early-vs-late acute paired comparison (234 paired observations across 39 cytokines). No cytokine reaches FDR < 0.10, but the direction is informative: the 4 top-ranked cytokines — IL-1RA (mean Δ = −0.84), IL-6 (−0.91), IL-5 (−0.62), and IL-7 (−0.13) — all have **negative** deltas (all raw p = 0.031, FDR = 0.30), confirming that plasma cytokines decline from the first week into the second–fourth weeks. IP-10 shows the largest median decline (−0.88 log10 units, ~7.5× lower at 8–28 days vs ≤7 days, raw p = 0.094). The consistent negative direction across nearly all top cytokines supports the "acute inflammatory surge followed by resolution" pattern, even though the small n prevents statistical significance.
+
+# 4) Long-term follow-up: are recovered samples truly “baseline”?
+
+We have recovered plasma samples that are years out. A qualitative question raised in earlier work was:
+
+> Do some cytokines remain above true healthy baseline long after disease?
+
+This is not perfectly answered here (because recovered patients are not the same individuals as acute), but we can at least visualize distributions.
+
+```{r recovered-vs-healthy, fig.width=12, fig.height=8}
+plasma_all <- long_df %>%
+  filter(sample_type == "PLASMA", phenotype_category %in% c("SJS/TEN", "RECOVERED", "HEALTHY")) %>%
+  distinct(sample_instance_id, assay, .keep_all = TRUE) %>%
+  mutate(log10_value = log10(value_pg_ml + 0.001))
+
+subset_assays <- intersect(c("IFN-γ", "Granzyme B", "IP-10", "IL-15"), unique(plasma_all$assay))
+
+p_box <- plasma_all %>%
+  filter(assay %in% subset_assays) %>%
+  ggplot(aes(x = phenotype_category, y = log10_value, fill = phenotype_category)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+  geom_jitter(aes(text = paste0(
+    "Patient: ", patient_id,
+    "<br>Phenotype: ", phenotype_category,
+    "<br>Value: ", round(value_pg_ml, 2), " pg/mL"
+  )), width = 0.2, alpha = 0.4, size = 1.5) +
+  facet_wrap(~assay, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = c("SJS/TEN" = "#D55E00", "RECOVERED" = "#0072B2", "HEALTHY" = "#009E73")) +
+  labs(
+    title = "Plasma distributions: acute SJS/TEN vs recovered vs healthy (selected cytokines)",
+    x = "",
+    y = "log10(pg/mL + 0.001)",
+    fill = ""
+  ) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+interactive_plot(p_box)
+```
+
+**Result:** The boxplots compare 53 SJS/TEN plasma samples, 9 recovered samples, and 2 healthy samples for selected cytokines. The recovered group generally shows intermediate values between acute SJS/TEN and healthy, though with only 2 healthy samples, formal comparison is unreliable. For IFN-γ and Granzyme B, recovered values appear close to healthy baseline, suggesting these cytotoxic markers resolve after disease. For IP-10 and IL-15, some recovered samples appear slightly elevated compared to healthy, which could indicate persistent low-grade immune activation — but the n = 2 healthy group is too small to draw firm conclusions.
+
+# 5) Practical takeaways
+
+**For the paper, this analysis supports the following statements:**
+
+1. **Plasma cytokines decline during the acute phase:** The early-vs-late acute comparison (6 patients) shows consistent negative deltas across most cytokines, with IL-1RA, IL-6, IL-5, and IL-7 declining most. This supports the "acute surge followed by resolution" pattern.
+2. **Baseline ≤7 days is the clean prognostic window:** Since cytokines decline rapidly, later samples capture a different (resolving) phase. The ≤7-day definition used in Reports 33–34 is appropriate.
+3. **Longitudinal modeling is not feasible in this cohort:** Only 6 patients have paired early-late data, and the 11 patients with repeated sampling have uneven time coverage. The data supports cross-sectional comparisons, not formal time-series analysis.
+4. **Recovered patients are imperfect but acceptable controls:** With only 2 healthy plasma samples available, the 9 recovered samples are the best available baseline. Some recovered patients may retain low-grade immune activation, which would make our SJS-vs-control comparisons (Report 33) conservative.
+5. **For future studies:** Prospective, regularly-timed plasma collection (e.g., days 0, 3, 7, 14, 28, 90) would enable the longitudinal analysis that this retrospective cohort cannot support.
+
+```{r takeaways, echo=FALSE, results='asis'}
+cat("**Quick numbers (final outputs):**\n\n")
+cat("- SJS/TEN plasma samples: ", nrow(samples_plasma), "\n", sep = "")
+cat("- SJS/TEN plasma patients: ", n_distinct(samples_plasma$patient_id), "\n", sep = "")
+cat("- Patients with ≥2 plasma samples: ", sum(per_patient$n_samples >= 2), "\n", sep = "")
+cat("- Early-vs-late acute paired (patient+assay): ", nrow(paired_el), "\n", sep = "")
+cat("- Patients contributing to early-vs-late: ", n_distinct(paired_el$patient_id), "\n", sep = "")
+```

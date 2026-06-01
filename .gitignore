@@ -1,0 +1,21 @@
+# ---- Patient-level data: NEVER commit ----
+# The de-identified data bundle is shared on request, not published here.
+data/*.csv
+data/*.parquet
+data/*.xlsx
+!data/README.md
+!data/data_dictionary.json
+
+# ---- Rendered exploratory HTML: embeds de-identified patient-level values ----
+# Regenerate locally from the data bundle (see README). Not published.
+reports/*.html
+reports/*_files/
+
+# ---- R / build cruft ----
+.Rhistory
+.RData
+.Rproj.user
+*_cache/
+__pycache__/
+*.pyc
+.DS_Store
